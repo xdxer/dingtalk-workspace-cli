@@ -34,6 +34,7 @@ import (
 	apperrors "github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/errors"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/executor"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/logging"
+	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/profilemetadata"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/publishedmcp"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/requestmeta"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/runtimecontext"
@@ -373,7 +374,7 @@ func (r *runtimeRunner) Run(ctx context.Context, invocation executor.Invocation)
 		}
 		return r.runMultiProfile(ctx, invocation, selections)
 	}
-	if strings.TrimSpace(rawProfile) != "" {
+	if strings.TrimSpace(rawProfile) != "" && !isRegisteredIdentity(defaultConfigDir(), rawProfile) {
 		profile, err := runnerResolveProfile(defaultConfigDir(), rawProfile)
 		if err != nil {
 			return executor.Result{}, apperrors.NewValidation(err.Error())
@@ -489,6 +490,16 @@ func (r *runtimeRunner) runtimeEndpoint(ctx context.Context, profile, productID,
 	}
 	endpoint, err := discoverIdentityMCPEndpoint(ctx, r.transport, token, nil, xiaodingRunnerMCPID, "Runner")
 	return endpoint, err == nil, err
+}
+
+// isRegisteredIdentity reports whether selector already is the corpId:userId of
+// a known account, so that there is nothing to resolve. Resolving would take the
+// login lock that all dws processes share, and read every organization's
+// credential under it: a runner that calls every few seconds then waits for the
+// other processes on each call.
+func isRegisteredIdentity(configDir, selector string) bool {
+	profile, err := profilemetadata.ResolveReadOnly(configDir, selector)
+	return err == nil && profile != nil && profilemetadata.IdentitySelector(profile.CorpID, profile.UserID) == selector
 }
 
 // profileRuntimeSelector resolves the runtime profile selector for an
