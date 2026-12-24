@@ -55,6 +55,9 @@ const (
 var (
 	errProactiveBotChatFenced = errors.New("orca bot chat is fenced")
 	orcaNotifyLinkPattern     = regexp.MustCompile(`https?://[!-~]+`)
+	// Bots end some turns with a marker such as <!-- GOAL_COMPLETE -->. Orca hides
+	// it, DingTalk would show it as text.
+	orcaNotifyHTMLComment = regexp.MustCompile(`(?s)<!--.*?-->`)
 
 	orcaNotifyPollInterval       = 15 * time.Second
 	orcaNotifyAutomationCacheTTL = 60 * time.Second
@@ -1456,7 +1459,8 @@ func releaseHeldDoneItems(ledger *orcaNotifyLedgerState, nowMs int64) bool {
 }
 
 func sanitizeOrcaNotifyMultiline(raw string, maxRunes int) string {
-	cleaned := strings.ReplaceAll(raw, "\r\n", "\n")
+	cleaned := orcaNotifyHTMLComment.ReplaceAllString(raw, "")
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
 	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
 	var stripped strings.Builder
 	stripped.Grow(len(cleaned))

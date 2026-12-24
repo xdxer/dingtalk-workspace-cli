@@ -299,6 +299,21 @@ func TestCrossPlatformCoverageBuildAutomationRunNotifyRequest(t *testing.T) {
 		t.Fatalf("unexpected completed request: %+v", reqDone)
 	}
 
+	// Internal markers never reach the owner; a marker on its own falls back to the default text.
+	for content, want := range map[string]string{
+		"<!-- GOAL_COMPLETE -->":                       "任务已完成，可在 Orca 中查看完整记录。",
+		"3 PRs merged.\n\n<!-- GOAL_COMPLETE -->":      "3 PRs merged.",
+		"<!-- goal\nCOMPLETE -->\nDone, x < 3 --> ok.": "Done, x < 3 --> ok.",
+	} {
+		snapshot, _ := json.Marshal(map[string]string{"format": "plain_text", "content": content})
+		req, ok := buildAutomationRunNotifyRequest("b1", bot, auto, orcaAutomationRunRecord{
+			ID: "run-marker", Trigger: "scheduled", Status: "completed", OutputSnapshot: snapshot,
+		}, nowMs)
+		if !ok || req.Summary != want {
+			t.Fatalf("content %q: summary = %q, want %q", content, req.Summary, want)
+		}
+	}
+
 	// Completed with plain string outputSnapshot & null/non-string fallback.
 	if got := extractOrcaRunTextField(json.RawMessage(`"plain text"`)); got != "plain text" {
 		t.Fatalf("plain outputSnapshot = %q", got)
