@@ -2667,4 +2667,9 @@ func TestCrossPlatformCoverageAnswersAfterTheWait(t *testing.T) {
 	if _, waiting := f.lateAnswers.Load("r3"); !waiting || len(ledger.LateAnswers) != 2 {
 		t.Fatalf("late = %v", ledger.LateAnswers)
 	}
+	long := strings.Repeat("长", 2*orcaNotifySummaryMaxRunes)
+	f = scriptedOrca(t, orcaOK("orchestration inbox", orcaTestInbox(orcaTestAnswer(11, "r2", long))))
+	if got := sent(f); !slices.Equal(got, []string{"看 CI：" + long}) {
+		t.Fatalf("a long answer was cut: %d", len(got))
+	}
 }

@@ -34,6 +34,7 @@ import (
 const (
 	orcaNotifyLedgerVersion        = 1
 	orcaNotifySummaryMaxRunes      = 1000
+	orcaBotReplyMaxRunes           = 3000 // an answer the owner asked for, unlike a progress note
 	orcaNotifyErrorSummaryMaxRunes = 320
 	orcaNotifyTitleMaxRunes        = 140
 	orcaNotifyChatTitleMaxRunes    = 60
@@ -1907,7 +1908,7 @@ func (w *runnerWorker) queueLateAnswers(ctx context.Context, f *orcaForwarder, l
 		}
 		late.Delivered = found.answer.sequence
 		changed = true
-		text := sanitizeOrcaNotifyMultiline(found.answer.reply, orcaNotifySummaryMaxRunes)
+		text := sanitizeOrcaNotifyMultiline(found.answer.reply, orcaBotReplyMaxRunes)
 		if text == "" || isOrcaNoReplyText(text) {
 			continue
 		}
@@ -2039,6 +2040,9 @@ func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaF
 		dirty = true
 	}
 	if f.dropReopenedItems(ctx, ledger, activeEvents, nowMs) {
+		dirty = true
+	}
+	if w.dropMailedNotices(ledger, nowMs) {
 		dirty = true
 	}
 	if releaseHeldDoneItems(ledger, nowMs) {

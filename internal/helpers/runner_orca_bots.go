@@ -96,6 +96,7 @@ type runnerOrcaBotRoute struct {
 	BotName      string `json:"botName,omitempty"`
 	SessionTitle string `json:"sessionTitle,omitempty"`
 	NewSession   bool   `json:"newSession,omitempty"`
+	Mail         bool   `json:"mail,omitempty"` // deliver only; the answer comes back as a notification
 }
 
 // orcaBotLocalEnabled allows local opt-out via DWS_ORCA_BOTS=0|false|off|no.

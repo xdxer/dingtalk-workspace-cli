@@ -28,7 +28,7 @@ dws dev runner stop
 - 重复执行会用新参数替换原来的后台连接。升级 dws 后也这样做。同一个节点如果还有前台窗口在跑，请先按 `Ctrl+C` 停掉。
 - `status` 里 `connected` 是已连接，`reconnecting` 是正在重连，原因在 `lastError`。
 - 不再使用时，在这台电脑执行 `dws dev runner stop`，或用 `dws dev runner unbind` 同时释放云端名额。只在小钉里或别的电脑上解绑，后台连接会重新连上。
-- 通过 Orca 接入时，后台连接只推送要你拍板的事项、完成的事项和定时任务结果，不推送每一轮对话。同一个 Bot 一分钟内完成的事项合成一条。要恢复逐轮推送，连接前设置 `DWS_ORCA_CHAT_TURN_NOTIFY=1`。
+- 通过 Orca 接入时，后台连接只推送要你拍板的事项、完成的事项和定时任务结果，不推送每一轮对话。同一个 Bot 一分钟内完成的事项合成一条。你在小钉里交给 Bot 的话，它回信后也会推送，同一件事不再另发完成通知。要恢复逐轮推送，连接前设置 `DWS_ORCA_CHAT_TURN_NOTIFY=1`。
 
 本机 Agent 怎样交回结果、请主人拍板、主动通知，写在 [`dingtalk-runner`](../skills/multi/dingtalk-runner/SKILL.md) Skill 里，用 `dws skill setup` 安装。
 

@@ -261,6 +261,7 @@ type runnerWorker struct {
 	turns                      runnerKeyLocks
 	delivering                 runnerKeyLocks
 	issued                     map[string]string // protected by the forwarder session mutex
+	mail                       orcaMail
 	deliveryCtx                context.Context
 	wg                         sync.WaitGroup
 }
@@ -502,6 +503,7 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	if f, isOrca := w.fwd.(*orcaForwarder); isOrca && f.localRunner && orcaBotLocalEnabled() {
 		w.startOrcaBotsDiscoveryLoop(ctx, f)
 		w.startOrcaProactiveNotifyLoop(ctx, f)
+		w.startOrcaMailLoop(ctx, f)
 	}
 
 	for {
@@ -653,6 +655,13 @@ func (w *runnerWorker) storeProactiveNotifyEnabled(enabled bool) bool {
 	if _, isOrca := w.fwd.(*orcaForwarder); isOrca {
 		w.binding.Health.touch(func(hb *connectHeartbeat) { hb.OrcaNotify = state })
 	}
+	if changed {
+		// The server routes mail by the reported capability.
+		select {
+		case w.botsRefresh <- struct{}{}:
+		default:
+		}
+	}
 	return changed
 }
 
@@ -775,6 +784,9 @@ func (w *runnerWorker) startOrcaBotsDiscoveryLoop(ctx context.Context, f *orcaFo
 }
 
 func (w *runnerWorker) effectiveCapabilities(caps []string) []string {
+	if w.notifiesOwner() {
+		return append(slices.Clone(caps), runnerCapOrcaMail)
+	}
 	if w.supportsOrcaBots() {
 		return caps
 	}
@@ -1539,6 +1551,9 @@ func (w *runnerWorker) forwardBotTurn(
 	}
 	if task.ResumeStrict && resumeID == "" {
 		return "", "", errRunnerResumeStrictFailed
+	}
+	if route.Mail {
+		return w.deliverBotMail(ctx, f, key, resumeID, route, prompt)
 	}
 	lockKey := "bot:" + route.BotID
 	if route.NewSession {
