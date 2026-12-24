@@ -70,12 +70,19 @@ func newDevRunnerCommand() *cobra.Command {
 		RunE:              groupRunE,
 	}
 	newGroupCommand(root)
+	status, stop := newRunnerStatusCommand(), newRunnerStopCommand()
+	for _, cmd := range []*cobra.Command{status, stop} {
+		if cmd.Annotations == nil {
+			cmd.Annotations = map[string]string{}
+		}
+		cmd.Annotations[cli.GrayLocal] = "true"
+	}
 	root.AddCommand(
 		newRunnerDetectCommand(),
 		newRunnerConnectCommand(),
 		newRunnerListCommand(),
-		newRunnerStatusCommand(),
-		newRunnerStopCommand(),
+		status,
+		stop,
 		newRunnerUnbindCommand(),
 	)
 	return root

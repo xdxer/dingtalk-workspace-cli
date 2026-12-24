@@ -28,10 +28,12 @@ import (
 	"time"
 
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/auth"
+	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/cli"
 	apperrors "github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/errors"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/output"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/testseam"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/pkg/config"
+	"github.com/spf13/cobra"
 )
 
 func runnerDaemonTestDirs(t *testing.T) (string, string) {
@@ -472,5 +474,22 @@ func TestRunnerStatusNamesWhatTheOwnerCanFix(t *testing.T) {
 	noteRunnerStartFailure(runnerBinding{BindingID: "lr-1"}, "找不到 Orca 主 Bot")
 	if hb, _ := readConnectHeartbeat(filepath.Join(connectBaseDir(), "lr-1")); hb == nil || hb.LastError != "找不到 Orca 主 Bot" {
 		t.Fatalf("status keeps an old reason: %+v", hb)
+	}
+}
+
+func TestRunnerStatusAndStopWorkOffline(t *testing.T) {
+	asked := ""
+	offline := func(cmd *cobra.Command, _ cli.GrayMode) (cli.GrayGrants, error) {
+		asked += cmd.Name() + " "
+		return cli.GrayGrants{}, errors.New("offline")
+	}
+	for _, cmd := range newDevRunnerCommand().Commands() {
+		local := cmd.Name() == "status" || cmd.Name() == "stop"
+		if err := cli.CheckGrayExecution(cmd, offline); (err == nil) != local {
+			t.Errorf("%s: err = %v", cmd.Name(), err)
+		}
+	}
+	if strings.Contains(asked, "status") || strings.Contains(asked, "stop") {
+		t.Errorf("local commands asked the server: %s", asked)
 	}
 }

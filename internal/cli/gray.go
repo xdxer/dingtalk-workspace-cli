@@ -14,6 +14,11 @@ import (
 const GrayProduct = "dws.gray.product"
 const GrayCommand = "dws.gray.command"
 
+// GrayLocal marks a command that only manages what already runs on this
+// computer. It must work without a network, so it skips the online check. It
+// stays hidden from accounts outside the gray.
+const GrayLocal = "dws.gray.local"
+
 // GrayCachedProduct opts a product into cached discovery and execution with a
 // refresh when the account has no current decision.
 const GrayCachedProduct = "dws.gray.cached-product"
@@ -70,7 +75,7 @@ func (r grayRule) allows(g GrayGrants) bool {
 
 func CheckGrayExecution(cmd *cobra.Command, access GrayAccess) error {
 	r := ruleFor(cmd)
-	if r == (grayRule{}) {
+	if r == (grayRule{}) || cmd.Annotations[GrayLocal] != "" {
 		return nil
 	}
 	mode := GrayExecute
