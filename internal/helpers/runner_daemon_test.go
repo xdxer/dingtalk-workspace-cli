@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/auth"
+	apperrors "github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/errors"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/output"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/testseam"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/pkg/config"
@@ -39,6 +41,7 @@ func runnerDaemonTestDirs(t *testing.T) (string, string) {
 	testseam.Swap(t, &runnerConfigDir, func() string { return root })
 	testseam.Swap(t, &runnerDaemonAutostartDir, func() string { return agents })
 	testseam.Swap(t, &runnerLaunchctl, func(...string) error { return nil })
+	testseam.Swap(t, &runnerCleanupGroup, func(int) {})
 	useRunnerDaemonDir()
 	return root, agents
 }
@@ -106,7 +109,7 @@ func TestRunnerAutostartKeepsSecretsOut(t *testing.T) {
 		t.Fatal("autostart should read as enabled")
 	}
 	for range 2 {
-		if err := removeRunnerAutostart("lr-1"); err != nil {
+		if err := removeRunnerAutostartFile("lr-1"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -234,7 +237,7 @@ func TestRunnerStatusAndStop(t *testing.T) {
 		if pid == 104 {
 			return "/usr/bin/some-other-app", nil
 		}
-		return "dws dev runner connect --daemon-supervise", nil
+		return fmt.Sprintf("dws dev runner connect --daemon-supervise --binding-id=lr-%d", pid-100), nil
 	})
 	var signalled []int
 	daemonSignalProcess = func(p *os.Process, _ os.Signal) error {
@@ -275,10 +278,10 @@ func TestRunnerStatusAndStop(t *testing.T) {
 
 func TestStopRunnerDaemonEndsOrphanWorker(t *testing.T) {
 	runnerDaemonTestDirs(t)
-	seedRunnerDaemon(t, "lr-1", "Mac", 101, connectHeartbeat{Pid: 202})
+	seedRunnerDaemon(t, "lr-1", "Mac", 101, connectHeartbeat{Pid: 202, ClientID: "lr-1"})
 	alive := map[int]bool{202: true}
 	daemonProcessAlive = func(pid int) bool { return alive[pid] }
-	testseam.Swap(t, &runnerDaemonCommandLine, func(int) (string, error) { return "dws dev runner connect --daemon-worker", nil })
+	testseam.Swap(t, &runnerDaemonCommandLine, func(int) (string, error) { return "dws dev runner connect --daemon-worker --binding-id=lr-1", nil })
 	daemonSignalProcess = func(p *os.Process, _ os.Signal) error { alive[p.Pid] = false; return nil }
 	helperSleep = func(time.Duration) {}
 	if _, err := stopRunnerDaemon(io.Discard, "lr-1"); err != nil {
@@ -291,7 +294,7 @@ func TestStopRunnerDaemonEndsOrphanWorker(t *testing.T) {
 
 func TestRunnerSupervisorCheckKeepsOneSupervisor(t *testing.T) {
 	root, _ := runnerDaemonTestDirs(t)
-	dir := seedRunnerDaemon(t, "lr-1", "Mac", 101, connectHeartbeat{Pid: 202})
+	dir := seedRunnerDaemon(t, "lr-1", "Mac", 101, connectHeartbeat{Pid: 202, ClientID: "lr-1"})
 	t.Setenv("DWS_CONNECT_DAEMON_DIR", filepath.Join(root, "runner-daemon"))
 	t.Setenv("DWS_CONNECT_DAEMON_DIRKEY", "lr-1")
 	t.Setenv("DWS_CONNECT_DAEMON_ALWAYSON", "true")
@@ -300,9 +303,9 @@ func TestRunnerSupervisorCheckKeepsOneSupervisor(t *testing.T) {
 	daemonProcessAlive = func(pid int) bool { return alive[pid] }
 	testseam.Swap(t, &runnerDaemonCommandLine, func(pid int) (string, error) {
 		if pid == 101 {
-			return "dws dev runner connect --daemon-supervise", nil
+			return "dws dev runner connect --daemon-supervise --binding-id=lr-1", nil
 		}
-		return "dws dev runner connect --daemon-worker", nil
+		return "dws dev runner connect --daemon-worker --binding-id=lr-1", nil
 	})
 	daemonSignalProcess = func(p *os.Process, _ os.Signal) error { alive[p.Pid] = false; return nil }
 	helperSleep = func(time.Duration) {}
@@ -335,5 +338,138 @@ func TestRunnerSupervisorCheckKeepsOneSupervisor(t *testing.T) {
 	}
 	if st, _ := readDaemonState(dir); st == nil || st.Pid != os.Getpid() {
 		t.Fatalf("state = %+v", st)
+	}
+}
+
+func TestStopRunnerDaemonSignalsOnceAndUnloadsAfterwards(t *testing.T) {
+	_, agents := runnerDaemonTestDirs(t)
+	seedRunnerDaemon(t, "lr-1", "Mac", 101, connectHeartbeat{Pid: 202, ClientID: "lr-1"})
+	if err := os.MkdirAll(agents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runnerAutostartPath("lr-1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alive := map[int]bool{101: true, 202: true}
+	daemonProcessAlive = func(pid int) bool { return alive[pid] }
+	testseam.Swap(t, &runnerDaemonCommandLine, func(pid int) (string, error) {
+		return map[int]string{
+			101: "dws connect --daemon-supervise --binding-id=lr-1", 202: "dws connect --daemon-worker --binding-id=lr-1",
+		}[pid], nil
+	})
+	var events []string
+	daemonSignalProcess = func(p *os.Process, sig os.Signal) error {
+		events = append(events, fmt.Sprint(p.Pid, " ", sig))
+		alive[101], alive[202] = false, false
+		return nil
+	}
+	testseam.Swap(t, &runnerLaunchctl, func(args ...string) error { events = append(events, args[0]); return nil })
+	helperSleep = func(time.Duration) {}
+	if status, err := stopRunnerDaemon(io.Discard, "lr-1"); err != nil || status != "stopped" {
+		t.Fatalf("stop = %q, %v", status, err)
+	}
+	if want := []string{"101 terminated", "bootout"}; !slices.Equal(events, want) {
+		t.Fatalf("a second SIGTERM would abandon the running task: %v", events)
+	}
+}
+
+func TestRunnerDaemonLeavesOtherNodesAlone(t *testing.T) {
+	runnerDaemonTestDirs(t)
+	daemonProcessAlive = func(int) bool { return true }
+	testseam.Swap(t, &runnerDaemonCommandLine, func(int) (string, error) {
+		return "dws connect --daemon-supervise --daemon-worker --binding-id=lr-10", nil
+	})
+	daemonSignalProcess = func(p *os.Process, _ os.Signal) error {
+		t.Fatalf("signalled pid %d of another node", p.Pid)
+		return nil
+	}
+	seedRunnerDaemon(t, "lr-1", "Mac", 101, connectHeartbeat{Pid: 202, ClientID: "lr-1"})
+	if status, err := stopRunnerDaemon(io.Discard, "lr-1"); err != nil || status != "not_running" {
+		t.Fatalf("stop = %q, %v", status, err)
+	}
+}
+
+func TestRunnerStopTellsSameNamesApart(t *testing.T) {
+	runnerDaemonTestDirs(t)
+	daemonProcessAlive = func(int) bool { return false }
+	for _, id := range []string{"lr-1", "lr-2"} {
+		seedRunnerDaemon(t, id, "Mac-codex", 101, connectHeartbeat{})
+	}
+	stop := func(args ...string) error {
+		cmd := newRunnerStopCommand()
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.Flags().Bool("yes", true, "")
+		if err := cmd.ParseFlags(args); err != nil {
+			t.Fatal(err)
+		}
+		ctx, _ := output.WithResultStore(t.Context())
+		cmd.SetContext(ctx)
+		return runRunnerStop(cmd, nil)
+	}
+	if err := stop("--name", "Mac-codex"); err == nil || !strings.Contains(err.Error(), "--binding-id") {
+		t.Fatalf("err = %v", err)
+	}
+	t.Setenv(runnerTaskEnv, "lr-2")
+	if err := stop("--binding-id", "lr-2"); err == nil || !strings.Contains(err.Error(), "当前任务") {
+		t.Fatalf("a task must not stop its own runner: %v", err)
+	}
+	if err := stop("--binding-id", "lr-1"); err != nil {
+		t.Fatal(err)
+	}
+	if items, _ := listRunnerDaemons(); len(items) != 1 || items[0].BindingID != "lr-2" {
+		t.Fatalf("items = %+v", items)
+	}
+}
+
+func TestRunnerDaemonKeepsChoicesButNoSecrets(t *testing.T) {
+	t.Setenv(orcaBotsLocalEnableEnv, "0")
+	t.Setenv("DWS_AGENT_MODEL", "opus")
+	env := runnerDaemonEnv("lr-1", runnerBinding{BindingID: "lr-1"})
+	for _, want := range [][2]string{{orcaBotsLocalEnableEnv, "0"}, {"DWS_AGENT_MODEL", "opus"}, {"DWS_CONNECT_DAEMON_NOTIFY_STAFF_ID", ""}} {
+		if !slices.Contains(env, want) {
+			t.Errorf("a restart by launchd loses %v", want)
+		}
+	}
+	for flag, value := range map[string]string{"client-secret": "s", "proxy": "http://u:p@host:1"} {
+		cmd := daemonTestCommand()
+		cmd.Flags().String(flag, "", "")
+		if err := rejectDaemonSecrets(cmd); err != nil {
+			t.Fatalf("an unset --%s must not matter: %v", flag, err)
+		}
+		if err := cmd.Flags().Set(flag, value); err != nil {
+			t.Fatal(err)
+		}
+		if err := rejectDaemonSecrets(cmd); err == nil {
+			t.Errorf("--%s would be written to disk", flag)
+		}
+	}
+	t.Setenv("DWS_CONNECT_DAEMON_DIRKEY", "lr-1")
+	t.Setenv(runnerTaskEnv, "")
+	clearDaemonEnv("lr-1")
+	if _, ok := os.LookupEnv("DWS_CONNECT_DAEMON_DIRKEY"); ok || os.Getenv(runnerTaskEnv) != "lr-1" {
+		t.Fatal("agents must not inherit the supervisor settings")
+	}
+}
+
+func TestRunnerStatusNamesWhatTheOwnerCanFix(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("open stream: %w", auth.ErrTokenDataNotFound), "dws auth login"},
+		{apperrors.NewAuth("expired"), "dws auth login"},
+		{errRunnerLoginLockBusy, "占用登录信息"},
+		{errors.New("dial 10.0.0.1"), "正在重试"},
+	} {
+		if got := runnerDaemonFailure(tc.err); !strings.Contains(got, tc.want) || strings.Contains(got, "10.0.0.1") {
+			t.Errorf("runnerDaemonFailure(%v) = %q", tc.err, got)
+		}
+	}
+	runnerDaemonTestDirs(t)
+	seedRunnerDaemon(t, "lr-1", "Mac", 101, connectHeartbeat{LastError: "登录已失效", LastErrorUnix: 1})
+	noteRunnerStartFailure(runnerBinding{BindingID: "lr-1"}, "找不到 Orca 主 Bot")
+	if hb, _ := readConnectHeartbeat(filepath.Join(connectBaseDir(), "lr-1")); hb == nil || hb.LastError != "找不到 Orca 主 Bot" {
+		t.Fatalf("status keeps an old reason: %+v", hb)
 	}
 }

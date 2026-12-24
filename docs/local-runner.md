@@ -24,10 +24,10 @@ dws dev runner stop
 ```
 
 - 断网、休眠、Orca 没开时一直重试，间隔最长 60 秒，不会放弃。进程异常退出也会重新拉起。
-- macOS 重新登录后自动恢复，平时每 5 分钟检查一次，后台进程被结束也会重新拉起。配置在 `~/Library/LaunchAgents/com.dingtalk.dws.runner.<bindingId>.plist`，里面只有 `PATH` 和 Runner 自己的参数，没有登录凭证。Windows 不支持 `--daemon`，Linux 重启后需要再执行一次。
+- macOS 重新登录后自动恢复，平时每 5 分钟检查一次，后台进程被结束也会重新拉起。配置在 `~/Library/LaunchAgents/com.dingtalk.dws.runner.<bindingId>.plist`，里面只有 `PATH` 和 Runner 自己的参数，没有登录凭证。`--daemon` 因此不接受 `--client-secret` 和带账号密码的 `--proxy`，代理环境变量也不会保留。Windows 不支持 `--daemon`，Linux 重启后需要再执行一次。
 - 重复执行会用新参数替换原来的后台连接。升级 dws 后也这样做。同一个节点如果还有前台窗口在跑，请先按 `Ctrl+C` 停掉。
 - `status` 里 `connected` 是已连接，`reconnecting` 是正在重连，原因在 `lastError`。
-- 在小钉里解绑节点后，后台连接会停止，也不再自动恢复。
+- 不再使用时，在这台电脑执行 `dws dev runner stop`，或用 `dws dev runner unbind` 同时释放云端名额。只在小钉里或别的电脑上解绑，后台连接会重新连上。
 - 通过 Orca 接入时，后台连接只推送要你拍板的事项、完成的事项和定时任务结果，不推送每一轮对话。要恢复逐轮推送，连接前设置 `DWS_ORCA_CHAT_TURN_NOTIFY=1`。
 
 本机 Agent 怎样交回结果、请主人拍板、主动通知，写在 [`dingtalk-runner`](../skills/multi/dingtalk-runner/SKILL.md) Skill 里，用 `dws skill setup` 安装。

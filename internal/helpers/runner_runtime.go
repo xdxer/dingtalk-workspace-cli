@@ -245,6 +245,8 @@ type runnerWorker struct {
 	botsUnsupported            atomic.Bool // sticky for this worker if any required gateway field is rejected
 	proactiveNotifyEnabled     atomic.Bool
 	proactiveNotifyUnsupported atomic.Bool // sticky if gateway lacks local_runner_notify tool
+	notifyStatePrinted         atomic.Bool
+	notifyScanIncomplete       bool // only the notify loop uses it
 	botsMu                     sync.RWMutex
 	botsPayload                string
 	botsContentKey             string
@@ -367,11 +369,15 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	var transportMu sync.Mutex
 	wasDisconnected := false
 	lastReconnects := 0
+	var lockBusy atomic.Bool
 
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		consumerDone <- consumeRunnerEvents(ctx, consumer, InternalPersonalEventCallbacks{
+		consumerDone <- consumeRunnerEvents(ctx, consumer, func(err error) {
+			w.logError("stream", "", "STREAM_RETRY", err)
+			lockBusy.Store(true)
+		}, InternalPersonalEventCallbacks{
 			SourceID: runnerPersonalStreamSourceID(binding.DeviceID),
 			OnReady: func() {
 				select {
@@ -430,6 +436,9 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 			return streamExit(err)
 		case <-readyTimer.C:
 			w.logError("stream", "", "READY_TIMEOUT", context.DeadlineExceeded)
+			if lockBusy.Load() {
+				return errRunnerLoginLockBusy
+			}
 			return errors.New("runner event stream ready timeout")
 		case <-ctx.Done():
 			return nil
@@ -526,12 +535,13 @@ func runnerPersonalTransportReady(status transport.StatusSource) bool {
 // consumeRunnerEvents restarts the stream when it lost the race for the shared
 // login lock. Other dws processes hold that lock only briefly, so this must
 // not end a runner that is otherwise healthy.
-func consumeRunnerEvents(ctx context.Context, consumer InternalPersonalEventConsumer, callbacks InternalPersonalEventCallbacks) error {
+func consumeRunnerEvents(ctx context.Context, consumer InternalPersonalEventConsumer, onRetry func(error), callbacks InternalPersonalEventCallbacks) error {
 	for {
 		err := consumer(ctx, personal.EventXiaodingTaskAvailable, callbacks)
 		if !isLoginLockBusy(err) {
 			return err
 		}
+		onRetry(err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -624,10 +634,11 @@ func (w *runnerWorker) setServerProactiveNotifyEnabled(enabled bool) {
 	}
 }
 
-// storeProactiveNotifyEnabled reports whether the state changed. A supervisor
-// reads the printed line: being connected does not mean notifications are on.
+// storeProactiveNotifyEnabled reports whether the state changed. It prints the
+// first state too: being connected does not mean notifications are on.
 func (w *runnerWorker) storeProactiveNotifyEnabled(enabled bool) bool {
-	if w.proactiveNotifyEnabled.Swap(enabled) == enabled {
+	changed := w.proactiveNotifyEnabled.Swap(enabled) != enabled
+	if first := w.notifyStatePrinted.CompareAndSwap(false, true); !first && !changed {
 		return false
 	}
 	state := "off"
@@ -635,7 +646,7 @@ func (w *runnerWorker) storeProactiveNotifyEnabled(enabled bool) bool {
 		state = "on"
 	}
 	fmt.Fprintln(os.Stderr, "[runner] orca_notify="+state)
-	return true
+	return changed
 }
 
 func (w *runnerWorker) disableUnsupportedProactiveNotify() {
@@ -824,7 +835,7 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 	}
 	if err != nil {
 		w.logError("heartbeat", "", "RPC_FAILED", err)
-		w.binding.Health.onError(errors.New("heartbeat failed"))
+		w.binding.Health.onError(errors.New(runnerDaemonFailure(err)))
 		if isRunnerTerminalRPCError(err) {
 			return err
 		}

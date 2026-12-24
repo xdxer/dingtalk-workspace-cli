@@ -441,8 +441,10 @@ func callRunnerMCP(ctx context.Context, tool string, req any, dest any) error {
 // isLoginLockBusy reports that other dws processes held the shared login lock
 // for the whole wait, before any request was made.
 func isLoginLockBusy(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "timeout acquiring token lock")
+	return errors.Is(err, errRunnerLoginLockBusy) || err != nil && strings.Contains(err.Error(), "timeout acquiring token lock")
 }
+
+var errRunnerLoginLockBusy = errors.New("另一个 dws 进程一直占用登录信息，请稍后再试")
 
 func runnerBindingLookupMiss(err error) bool {
 	if runnerErrorCode(err) != runnerErrRunnerNotFound {

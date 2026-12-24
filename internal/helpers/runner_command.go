@@ -284,6 +284,7 @@ func newRunnerStopCommand() *cobra.Command {
 		RunE:          runRunnerStop,
 		Flags: []LeafFlag{
 			{Name: "name", Usage: "要停止的 Runner 名称；本机只有一个时可省略", Trim: true},
+			{Name: "binding-id", Usage: "要停止的 Runner 绑定 ID；重名时使用", Trim: true},
 		},
 		Contract: LeafContract{
 			Identity: contract.ToolIdentitySpec{
@@ -297,7 +298,7 @@ func newRunnerStopCommand() *cobra.Command {
 			Description: "停止本机后台常驻的 Runner，并取消登录后自动恢复。",
 			Result:      runnerResultSpec(runnerStopSchema),
 			Interface:   &contract.InterfaceSpec{Mode: contract.InterfaceModeComposite, Availability: contract.InterfaceAvailable, Reason: "停止本机后台 Runner 进程"},
-			Parameters:  []contract.ParamDecl{{Name: "name", Property: "name"}},
+			Parameters:  []contract.ParamDecl{{Name: "name", Property: "name"}, {Name: "binding-id", Property: "bindingId"}},
 			Selection: contract.SelectionSpec{
 				AgentSummary: "停止本机后台 Runner",
 				UseWhen:      []string{"不再让小钉调度这台电脑"},
@@ -546,7 +547,16 @@ func rejectRunnerWriteMock(cmd *cobra.Command) error {
 	return nil
 }
 
-func runRunnerConnect(cmd *cobra.Command, owner *runnerIdentity) error {
+func runRunnerConnect(cmd *cobra.Command, owner *runnerIdentity) (err error) {
+	daemonWorker, connecting, reason := commandBoolFlag(cmd, daemonWorkerFlag), false, ""
+	defer func() {
+		if err != nil && daemonWorker && !connecting {
+			if reason == "" {
+				reason = runnerDaemonFailure(err)
+			}
+			noteRunnerStartFailure(runnerBinding{BindingID: devAppStringFlag(cmd, "binding-id")}, reason)
+		}
+	}()
 	if err := rejectRunnerWriteMock(cmd); err != nil {
 		return err
 	}
@@ -617,6 +627,7 @@ func runRunnerConnect(cmd *cobra.Command, owner *runnerIdentity) error {
 	if channel == "orca" && opts.OrcaBot != "" {
 		bot, err := resolveDefaultOrcaBot(cmd.Context(), opts)
 		if err != nil {
+			reason = "找不到 Orca 主 Bot，请确认 Orca 已打开"
 			return err
 		}
 		opts.OrcaBot = bot.ID
@@ -650,10 +661,11 @@ func runRunnerConnect(cmd *cobra.Command, owner *runnerIdentity) error {
 	if commandBoolFlag(cmd, daemonFlag) {
 		return startRunnerDaemon(cmd, binding)
 	}
-	daemonWorker := commandBoolFlag(cmd, daemonWorkerFlag)
 	if daemonWorker {
 		binding.Health = newRunnerDaemonHealth(binding)
+		clearDaemonEnv(runnerDaemonKey(binding.BindingID))
 	}
+	connecting = true
 
 	ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -772,6 +784,13 @@ func runRunnerUnbind(cmd *cobra.Command, owner *runnerIdentity) error {
 	state := resp.State
 	if state == "" {
 		state = "unregistered"
+	}
+	// A background runner on this computer would connect the node again.
+	useRunnerDaemonDir()
+	if _, statErr := os.Stat(filepath.Join(connectBaseDir(), runnerDaemonKey(bindingID))); statErr == nil {
+		if _, err := stopRunnerDaemon(cmd.ErrOrStderr(), runnerDaemonKey(bindingID)); err != nil {
+			return err
+		}
 	}
 	return writeDWSMachineEnvelope(cmd, map[string]any{
 		"organization": owner.organization(),

@@ -33,10 +33,10 @@ metadata:
 
 ```sh
 orca bot item add --title '整理竞品报告' --done-means '报告链接已给到主人' --status in-progress
-orca bot item done <编号> --comment '报告写好了：结论是……'
+orca bot item done <编号> --note '报告写好了：结论是……'
 ```
 
-关闭事项后，`--comment` 的内容会发到小钉。
+关闭事项后，`--note` 的内容会发到小钉。
 
 ## 请主人拍板
 
@@ -73,7 +73,8 @@ dws dev runner connect --channel codex --daemon
 |---|---|
 | 小钉说找不到本机节点 | `dws dev runner status`。没有记录就重新连接；`reconnecting` 看 `lastError` |
 | `lastError` 说登录失效 | 主人执行 `dws auth login`，之后会自动连上 |
-| 能派活，但收不到选项卡 | 日志（`logPath`）里是 `orca_notify=off`，说明账号还没开通主动通知，告诉主人 |
-| 不想再被调度 | `dws dev runner stop`。释放云端名额用 `dws dev runner unbind` |
+| `lastError` 说找不到 Orca 主 Bot | 打开 Orca，之后会自动连上 |
+| 能派活，但收不到选项卡 | 看日志（`logPath`）里最后一条 `orca_notify=`。是 `off` 说明账号还没开通主动通知，告诉主人 |
+| 不想再被调度 | 在这台电脑上执行 `dws dev runner stop`。释放云端名额用 `dws dev runner unbind`，它会同时停掉这台电脑的后台连接 |
 
-停止和解绑先问主人。
+停止和解绑先问主人。任务就跑在这个节点上时，不要自己重连或停止，请主人在终端执行。

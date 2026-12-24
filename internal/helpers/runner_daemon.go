@@ -18,10 +18,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -29,6 +31,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/auth"
 	apperrors "github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/errors"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/output"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/pkg/config"
@@ -44,6 +47,8 @@ const (
 	runnerDaemonReadyTimeout = 45 * time.Second
 	runnerAutostartPrefix    = "com.dingtalk.dws.runner."
 	runnerAutostartCheckSecs = 300
+	// runnerTaskEnv tells an agent which node its task came through.
+	runnerTaskEnv = "DWS_RUNNER_TASK_NODE"
 )
 
 var (
@@ -59,6 +64,7 @@ var (
 		defer cancel()
 		return exec.CommandContext(ctx, "launchctl", args...).Run()
 	}
+	runnerCleanupGroup = cleanupWorkerProcessGroup
 	// runnerDaemonCommandLine guards against a pid reused after a reboot.
 	runnerDaemonCommandLine = func(pid int) (string, error) {
 		out, err := daemonCommand("ps", "-ww", "-o", "command=", "-p", fmt.Sprint(pid)).Output()
@@ -79,7 +85,14 @@ func runnerSupervisorRunning(st *daemonState) bool {
 		return false
 	}
 	command, err := runnerDaemonCommandLine(st.Pid)
-	return err != nil || strings.Contains(command, "--"+daemonSuperviseFlag)
+	return err != nil || isRunnerDaemonProcess(command, daemonSuperviseFlag, st.ClientID)
+}
+
+// isRunnerDaemonProcess also compares the binding: after a reboot a reused pid may
+// belong to the daemon of another node.
+func isRunnerDaemonProcess(command, role, bindingID string) bool {
+	args := strings.Fields(command)
+	return slices.Contains(args, "--"+role) && slices.Contains(args, "--binding-id="+bindingID)
 }
 
 // superviseRunner is what both `--daemon` and launchd start. Only one supervisor
@@ -92,8 +105,11 @@ func superviseRunner(cmd *cobra.Command) error {
 	}
 	if st, _ := readDaemonState(dir); !runnerSupervisorRunning(st) || st.Pid == os.Getpid() {
 		stopOrphanRunnerWorker(dir)
-		if err := runSupervisor(cmd); err != nil {
-			return err
+		// `runner stop` may have ended this check in the meantime.
+		if cmd.Context().Err() == nil {
+			if err := runSupervisor(cmd); err != nil {
+				return err
+			}
 		}
 	}
 	// Nobody reads this output. The result only tells the framework, and through
@@ -108,9 +124,11 @@ func stopOrphanRunnerWorker(dir string) {
 	if hb == nil || hb.Pid <= 0 || !daemonProcessAlive(hb.Pid) {
 		return
 	}
-	if command, err := runnerDaemonCommandLine(hb.Pid); err != nil || !strings.Contains(command, "--"+daemonWorkerFlag) {
+	if command, err := runnerDaemonCommandLine(hb.Pid); err != nil || !isRunnerDaemonProcess(command, daemonWorkerFlag, hb.ClientID) {
 		return
 	}
+	// The agent it started shares its process group.
+	defer runnerCleanupGroup(hb.Pid)
 	proc, err := daemonFindProcess(hb.Pid)
 	if err != nil {
 		return
@@ -130,8 +148,14 @@ func startRunnerDaemon(cmd *cobra.Command, binding runnerBinding) error {
 	if !daemonDetachEnabled {
 		return apperrors.NewValidation("当前系统不支持 --daemon，请在前台运行，或交给系统的服务管理工具")
 	}
+	if err := rejectDaemonSecrets(cmd); err != nil {
+		return err
+	}
 	useRunnerDaemonDir()
 	key := runnerDaemonKey(binding.BindingID)
+	if err := rejectFromOwnTask(key); err != nil {
+		return err
+	}
 	dir, err := connectDaemonDir(key)
 	if err != nil {
 		return apperrors.NewInternal("create runner daemon dir: " + err.Error())
@@ -186,6 +210,32 @@ func startRunnerDaemon(cmd *cobra.Command, binding runnerBinding) error {
 	})
 }
 
+// rejectDaemonSecrets keeps credentials out of the autostart file and out of the
+// arguments of a process that runs around the clock.
+func rejectDaemonSecrets(cmd *cobra.Command) error {
+	if f := cmd.Flag("client-secret"); f != nil && f.Changed {
+		return apperrors.NewValidation("--daemon 不能和 --client-secret 一起用，请先用 dws auth login 登录")
+	}
+	if f := cmd.Flag("proxy"); f != nil && f.Changed {
+		if u, err := url.Parse(f.Value.String()); err != nil || u.User != nil {
+			return apperrors.NewValidation("--daemon 不能使用带账号密码的 --proxy")
+		}
+	}
+	if os.Getenv("DWS_AGENT_CMD") != "" && !cmd.Flags().Changed("agent-cmd") {
+		return apperrors.NewValidation("后台常驻请用 --agent-cmd 指定命令，重启后不会保留环境变量 DWS_AGENT_CMD")
+	}
+	return nil
+}
+
+// rejectFromOwnTask stops a task from ending the runner that carries it out:
+// nothing would be left to start the runner again.
+func rejectFromOwnTask(key string) error {
+	if os.Getenv(runnerTaskEnv) != key {
+		return nil
+	}
+	return apperrors.NewValidation("当前任务就跑在这个节点上，在这里重连或停止会中断任务。请主人在自己的终端里执行")
+}
+
 func runnerDaemonGuide(state string, binding runnerBinding) string {
 	var b strings.Builder
 	if state == "connected" {
@@ -226,6 +276,19 @@ func runnerDaemonEnv(key string, binding runnerBinding) [][2]string {
 		{"DWS_CONNECT_DAEMON_ALWAYSON", "true"},
 		{daemonPersistentEnv, "true"},
 		{daemonNameEnv, binding.Name},
+		// Clear what a robot connector may have left in this environment.
+		{"DWS_CONNECT_DAEMON_NOTIFY_STAFF_ID", ""},
+		{"DWS_CONNECT_DAEMON_UNIFIEDAPPID", ""},
+		{"DWS_CONNECT_DAEMON_PROFILE", ""},
+	}
+	// launchd starts with an empty environment. Without these a restart would,
+	// for example, upload Bots although the user switched that off.
+	for _, name := range []string{
+		orcaBotsLocalEnableEnv, orcaAgentEnv, "DWS_AGENT_MODEL", "DWS_AGENT_PERMISSION_MODE", "DWS_AGENT_APPROVAL_MODE",
+	} {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			env = append(env, [2]string{name, v})
+		}
 	}
 	// Around the clock, a message after every desktop chat turn is noise. Bots
 	// report through items instead. An explicit setting still wins.
@@ -255,13 +318,39 @@ func newRunnerDaemonHealth(binding runnerBinding) *connectHealth {
 	return h
 }
 
+// clearDaemonEnv keeps the supervisor's settings away from agents. A connector
+// started by a task would otherwise be filed under this runner.
+func clearDaemonEnv(key string) {
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "DWS_CONNECT_DAEMON_") {
+			_ = os.Unsetenv(name)
+		}
+	}
+	_ = os.Setenv(runnerTaskEnv, key)
+}
+
+// noteRunnerStartFailure explains a worker that ended before it could connect.
+func noteRunnerStartFailure(binding runnerBinding, reason string) {
+	if binding.BindingID == "" {
+		return
+	}
+	h := newRunnerDaemonHealth(binding)
+	h.onError(errors.New(reason))
+	_ = h.flush()
+}
+
 // endRunnerDaemonWorker decides whether the supervisor should reconnect: any
 // error means yes. A node the owner revoked must stay away until they connect it
-// again.
+// again. "runner binding is not active" does not count: the server says the same
+// after a second runner of this node on this computer was closed.
 func endRunnerDaemonWorker(binding runnerBinding, err error) error {
 	if runnerErrorCode(err) == runnerErrRunnerRevoked {
 		fmt.Fprintln(os.Stderr, "节点已被解绑，后台连接停止。需要时重新执行 dws dev runner connect --daemon。")
-		_ = removeRunnerAutostart(runnerDaemonKey(binding.BindingID))
+		key := runnerDaemonKey(binding.BindingID)
+		if runnerAutostartEnabled(key) {
+			_ = removeRunnerAutostartFile(key)
+			unloadRunnerAutostart(key)
+		}
 		return nil
 	}
 	if err == nil {
@@ -275,6 +364,13 @@ func endRunnerDaemonWorker(binding runnerBinding, err error) error {
 // runnerDaemonFailure is what `runner status` shows. Raw errors may carry
 // internal addresses, so only known causes are spelled out.
 func runnerDaemonFailure(err error) string {
+	var typed *apperrors.Error
+	switch {
+	case errors.Is(err, auth.ErrTokenDataNotFound), errors.As(err, &typed) && typed.Category == apperrors.CategoryAuth:
+		return "登录已失效，请执行 dws auth login"
+	case isLoginLockBusy(err):
+		return "另一个 dws 进程一直占用登录信息，正在重试"
+	}
 	switch code := runnerErrorCode(err); code {
 	case runnerErrUnauthorized:
 		return "登录已失效，请执行 dws auth login"
@@ -350,10 +446,10 @@ func runRunnerStop(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	name := devAppStringFlag(cmd, "name")
+	name, bindingID := devAppStringFlag(cmd, "name"), devAppStringFlag(cmd, "binding-id")
 	var matched []runnerDaemonInfo
 	for _, item := range items {
-		if name == "" || item.Name == name {
+		if (name == "" || item.Name == name) && (bindingID == "" || item.BindingID == bindingID) {
 			matched = append(matched, item)
 		}
 	}
@@ -361,7 +457,7 @@ func runRunnerStop(cmd *cobra.Command, _ []string) error {
 		return apperrors.NewValidation("没有找到后台 Runner，用 dws dev runner status 查看", apperrors.WithReason("runner_not_found"))
 	}
 	if len(matched) > 1 {
-		return apperrors.NewValidation("有多个后台 Runner，请用 --name 指定要停的那个")
+		return apperrors.NewValidation("有多个后台 Runner，请用 --name 或 --binding-id 指定要停的那个，两者都能在 dws dev runner status 里看到")
 	}
 	target := matched[0]
 	if commandDryRun(cmd) {
@@ -369,6 +465,9 @@ func runRunnerStop(cmd *cobra.Command, _ []string) error {
 			"status": "planned", "name": target.Name, "bindingId": target.BindingID,
 			"steps": []string{"remove_autostart", "stop_background_runner"},
 		})
+	}
+	if err := rejectFromOwnTask(target.key); err != nil {
+		return err
 	}
 	status, err := stopRunnerDaemon(cmd.ErrOrStderr(), target.key)
 	if err != nil {
@@ -378,7 +477,8 @@ func runRunnerStop(cmd *cobra.Command, _ []string) error {
 }
 
 func stopRunnerDaemon(w io.Writer, key string) (string, error) {
-	if err := removeRunnerAutostart(key); err != nil {
+	autostart := runnerAutostartEnabled(key)
+	if err := removeRunnerAutostartFile(key); err != nil {
 		return "", apperrors.NewInternal("remove runner autostart: " + err.Error())
 	}
 	dir, err := connectDaemonDir(key)
@@ -396,6 +496,11 @@ func stopRunnerDaemon(w io.Writer, key string) (string, error) {
 			return "", err
 		}
 		status = result.Status
+	}
+	// Only now. launchd would send the supervisor a SIGTERM of its own, and dws
+	// takes a second one as "quit without finishing the running task".
+	if autostart {
+		unloadRunnerAutostart(key)
 	}
 	stopOrphanRunnerWorker(dir)
 	for _, path := range []string{daemonStatePath(dir), connectHeartbeatPath(dir)} {
@@ -423,19 +528,19 @@ func runnerAutostartEnabled(key string) bool {
 	return err == nil
 }
 
-func removeRunnerAutostart(key string) error {
+func removeRunnerAutostartFile(key string) error {
 	path := runnerAutostartPath(key)
 	if path == "" {
 		return nil
 	}
-	if err := os.Remove(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	_ = runnerLaunchctl("bootout", runnerLaunchDomain()+"/"+runnerAutostartPrefix+key)
 	return nil
+}
+
+func unloadRunnerAutostart(key string) {
+	_ = runnerLaunchctl("bootout", runnerLaunchDomain()+"/"+runnerAutostartPrefix+key)
 }
 
 func runnerLaunchDomain() string { return fmt.Sprintf("gui/%d", os.Getuid()) }

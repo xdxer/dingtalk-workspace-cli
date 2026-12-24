@@ -78,10 +78,12 @@ type orcaBotItemDecisionRec struct {
 // Kept just under the card limits enforced by the server, which falls back to
 // Markdown when a card does not fit.
 const (
-	orcaChoiceTitleMaxRunes   = 80
-	orcaChoiceTextMaxBytes    = 480
-	orcaChoiceContextMaxBytes = 1900
-	orcaChoiceOptionMaxRunes  = 100
+	orcaChoiceTitleMaxRunes    = 80
+	orcaChoiceHeadlineRunes    = 60
+	orcaChoiceHeadlineMinRunes = 16
+	orcaChoiceTextMaxBytes     = 480
+	orcaChoiceContextMaxBytes  = 1900
+	orcaChoiceOptionMaxRunes   = 100
 )
 
 type orcaNotifyChoicePayload struct {
@@ -914,7 +916,29 @@ func extractNeedsYouChoiceContext(item orcaBotItemRecord, questionPrompt string,
 			body = detailBlock
 		}
 	}
-	return truncateUTF8Bytes(strings.TrimSpace(body), orcaChoiceContextMaxBytes)
+	return strings.TrimSpace(body)
+}
+
+// splitLongQuestion cuts after the last punctuation mark that still fits a
+// headline, or in the middle of a sentence when there is none.
+func splitLongQuestion(question string) (string, string) {
+	runes := []rune(question)
+	cut := orcaChoiceHeadlineRunes
+	for i := cut - 1; i >= orcaChoiceHeadlineMinRunes; i-- {
+		if strings.ContainsRune("，。；：、！？,;:!?", runes[i]) {
+			cut = i + 1
+			break
+		}
+	}
+	return strings.TrimSpace(string(runes[:cut])), strings.TrimSpace(string(runes[cut:]))
+}
+
+func fitChoiceContext(body string) string {
+	if len(body) <= orcaChoiceContextMaxBytes {
+		return body
+	}
+	const more = "\n……内容较长，完整内容在 Orca 里看"
+	return truncateUTF8Bytes(body, orcaChoiceContextMaxBytes-len(more)) + more
 }
 
 func buildNeedsYouChoicePayload(bot runnerOrcaBotInfo, item orcaBotItemRecord) *orcaNotifyChoicePayload {
@@ -967,23 +991,20 @@ func buildNeedsYouChoicePayload(bot runnerOrcaBotInfo, item orcaBotItemRecord) *
 	subtitle = truncateUTF8Bytes(subtitle, orcaChoiceTextMaxBytes)
 	ctxBody := extractNeedsYouChoiceContext(item, dec.Question, dec.Replies)
 	if utf8.RuneCountInString(title) > orcaChoiceTitleMaxRunes {
-		// A long question reads badly as a headline. Lead with the item and
-		// show the whole question below it, never a truncated one.
+		// The answer sent back to the bot quotes only the title, so the title must
+		// say which question it was. The body carries on where the title stops.
 		question := title
-		title = itemTitle
-		if item.Number > 0 {
-			title = strings.TrimSpace(fmt.Sprintf("#%d %s", item.Number, itemTitle))
-		}
-		title = sanitizeOrcaBotText(title, orcaChoiceTitleMaxRunes)
-		if title == "" {
-			title = "需要你确认"
-		}
-		subtitle = question
-		if len(question) > orcaChoiceTextMaxBytes {
+		head, rest := splitLongQuestion(question)
+		title = head + "…"
+		if body := "…" + rest; len(body) <= orcaChoiceTextMaxBytes {
+			ctxBody = strings.TrimSpace(subtitle + "\n\n" + ctxBody)
+			subtitle = body
+		} else {
+			ctxBody = strings.TrimSpace(question + "\n\n" + subtitle + "\n\n" + ctxBody)
 			subtitle = "问题较长，点“查看更多”看全文"
-			ctxBody = truncateUTF8Bytes(strings.TrimSpace(question+"\n\n"+ctxBody), orcaChoiceContextMaxBytes)
 		}
 	}
+	ctxBody = fitChoiceContext(ctxBody)
 
 	return &orcaNotifyChoicePayload{
 		Tags:        tags,
@@ -1690,6 +1711,12 @@ func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaF
 	if ctx.Err() != nil {
 		return
 	}
+	if complete == w.notifyScanIncomplete {
+		w.notifyScanIncomplete = !complete
+		if !complete {
+			w.logError("notify", "", "SCAN_INCOMPLETE", errors.New("an orca listing failed; retrying"))
+		}
+	}
 	dirty := len(ledger.SeenEvents) != seenBefore || len(ledger.PausedBots) != pausedBefore
 	if !ledger.BaselineDone {
 		if !complete {
@@ -1881,9 +1908,16 @@ func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaF
 }
 
 func (w *runnerWorker) scheduleNotifyRetry(ledger *orcaNotifyLedgerState, id string, item *orcaNotifyPendingItem, nowMs int64, code string, err error) {
-	item.Attempts++
 	w.logError("notify", "", code, err)
-	if item.Attempts >= orcaNotifyMaxAttempts {
+	// Without an answer from the server the event itself is not the problem, so
+	// being offline must not use up its attempts.
+	if runnerErrorCode(err) != "" || item.Attempts < orcaNotifyMaxAttempts/2 {
+		item.Attempts++
+	}
+	// Someone still waits for these. They leave the queue once the item moves on.
+	waiting := item.Request.Kind == runnerNotifyKindNeedsYou || item.Request.Kind == runnerNotifyKindAutomationWaiting
+	if item.Attempts >= orcaNotifyMaxAttempts && !waiting {
+		w.logError("notify", "", "NOTIFY_DROPPED", err)
 		ledger.SeenEvents[id] = nowMs
 		delete(ledger.Pending, id)
 		return

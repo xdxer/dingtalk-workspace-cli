@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/event/transport"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/testseam"
@@ -71,14 +72,14 @@ func TestRunnerStillExitsOnOtherStreamErrors(t *testing.T) {
 	}
 }
 
-func TestRunnerPrintsNotifyStateOnlyWhenItChanges(t *testing.T) {
+func TestRunnerPrintsNotifyStateOnceAndOnChange(t *testing.T) {
 	w := &runnerWorker{}
 	stderr := captureDocFragmentStderr(t, func() {
 		for _, enabled := range []bool{false, true, true, false, false} {
 			w.storeProactiveNotifyEnabled(enabled)
 		}
 	})
-	if stderr != "[runner] orca_notify=on\n[runner] orca_notify=off\n" {
+	if stderr != "[runner] orca_notify=off\n[runner] orca_notify=on\n[runner] orca_notify=off\n" {
 		t.Fatalf("stderr=%q", stderr)
 	}
 }
@@ -94,12 +95,20 @@ func TestLongQuestionStaysOnTheCardInFull(t *testing.T) {
 		})
 	}
 	long := strings.Repeat("问", 81)
-	if c := build(long); c == nil || c.Title != "#12 发布新版本" || c.Text != long {
+	if c := build(long); c == nil || c.Title+c.Text != strings.Repeat("问", 60)+"……"+strings.Repeat("问", 21) || !strings.HasPrefix(c.Context, "事项 #12 · 发布新版本") {
 		t.Fatalf("long question: %+v", c)
 	}
-	longer := strings.Repeat("问", 200)
-	if c := build(longer); c == nil || c.Title != "#12 发布新版本" || !strings.Contains(c.Text, "查看更多") || !strings.HasPrefix(c.Context, longer) {
+	first, second := "方案甲已经在预发跑通三条主要路径，"+long, "方案乙还差正式环境的唤醒时延没有验证，"+long
+	a, b := build(first), build(second)
+	if a == nil || b == nil || a.Title != "方案甲已经在预发跑通三条主要路径，…" || a.Title == b.Title {
+		t.Fatalf("the bot only sees the title of the answered question: %+v %+v", a, b)
+	}
+	longer := strings.Repeat("问", 300)
+	if c := build(longer); c == nil || utf8.RuneCountInString(c.Title) > orcaChoiceTitleMaxRunes || !strings.Contains(c.Text, "查看更多") || !strings.HasPrefix(c.Context, longer) {
 		t.Fatalf("question beyond the body limit: %+v", c)
+	}
+	if c := build(strings.Repeat("问", 630)); c == nil || len(c.Context) > orcaChoiceContextMaxBytes || !strings.HasSuffix(c.Context, "在 Orca 里看") {
+		t.Fatalf("a cut body must say so: %+v", c)
 	}
 	if c := build("发布吗？"); c == nil || c.Title != "发布吗？" || c.Text != "事项 #12 · 发布新版本" {
 		t.Fatalf("short question changed: %+v", c)
@@ -171,5 +180,31 @@ func TestRunnerCallRepeatsOnlyWhileLoginLockIsBusy(t *testing.T) {
 		if caller.calls != tc.wantCalls || (err != nil) != tc.wantErr {
 			t.Fatalf("busy=%d calls=%d err=%v", tc.busy, caller.calls, err)
 		}
+	}
+}
+
+func TestDecisionOutlivesALongOutage(t *testing.T) {
+	retry := func(kind string, err error, times int) (*orcaNotifyPendingItem, bool) {
+		w := &runnerWorker{}
+		item := &orcaNotifyPendingItem{Request: runnerNotifyRequest{EventID: "e", Kind: kind}}
+		ledger := &orcaNotifyLedgerState{SeenEvents: map[string]int64{}, Pending: map[string]*orcaNotifyPendingItem{"e": item}}
+		captureDocFragmentStderr(t, func() {
+			for i := 0; i < times && ledger.Pending["e"] != nil; i++ {
+				w.scheduleNotifyRetry(ledger, "e", item, 1, "NOTIFY_RPC_FAILED", err)
+			}
+		})
+		return item, ledger.Pending["e"] != nil
+	}
+	offline, refused := errors.New("network is unreachable"), &runnerRPCError{Code: runnerErrServiceDisabled}
+	for _, kind := range []string{runnerNotifyKindNeedsYou, runnerNotifyKindAutomationCompleted} {
+		if item, kept := retry(kind, offline, 500); !kept || item.NextAttemptMs != 1+orcaNotifyRetryMax.Milliseconds() {
+			t.Fatalf("%s must wait for the network: kept=%t next=%d", kind, kept, item.NextAttemptMs)
+		}
+	}
+	if _, kept := retry(runnerNotifyKindNeedsYou, refused, 500); !kept {
+		t.Fatal("a question the bot still waits on must not be dropped")
+	}
+	if _, kept := retry(runnerNotifyKindAutomationCompleted, refused, 500); kept {
+		t.Fatal("a result the server keeps refusing must not retry for ever")
 	}
 }
