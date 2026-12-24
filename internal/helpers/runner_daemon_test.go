@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/output"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/testseam"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/pkg/config"
 )
@@ -308,11 +310,24 @@ func TestRunnerSupervisorCheckKeepsOneSupervisor(t *testing.T) {
 	runs := 0
 	daemonCommand = func(string, ...string) *exec.Cmd { runs++; return exec.Command("true") }
 
-	if err := superviseRunner(daemonTestCommand()); err != nil || runs != 0 || !alive[202] {
+	check := func() error {
+		cmd := daemonTestCommand()
+		output.SetCommandRollout(cmd, output.RolloutUnifiedActive)
+		ctx, _ := output.WithResultStore(t.Context())
+		cmd.SetContext(ctx)
+		if err := superviseRunner(cmd); err != nil {
+			return err
+		}
+		if code, emitted, err := output.EmitStoredResult(cmd); err != nil || !emitted || code != 0 {
+			return fmt.Errorf("launchd would see a failure: code=%d emitted=%t err=%v", code, emitted, err)
+		}
+		return nil
+	}
+	if err := check(); err != nil || runs != 0 || !alive[202] {
 		t.Fatalf("a check must leave a running daemon alone: err=%v runs=%d", err, runs)
 	}
 	alive[101] = false
-	if err := superviseRunner(daemonTestCommand()); err != nil || runs != 1 {
+	if err := check(); err != nil || runs != 1 {
 		t.Fatalf("a check must replace a killed supervisor: err=%v runs=%d", err, runs)
 	}
 	if alive[202] {

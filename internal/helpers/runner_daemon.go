@@ -30,6 +30,7 @@ import (
 	"github.com/spf13/cobra"
 
 	apperrors "github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/errors"
+	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/output"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/pkg/config"
 )
 
@@ -89,11 +90,16 @@ func superviseRunner(cmd *cobra.Command) error {
 	if err != nil {
 		return apperrors.NewInternal("resolve runner daemon dir: " + err.Error())
 	}
-	if st, _ := readDaemonState(dir); runnerSupervisorRunning(st) && st.Pid != os.Getpid() {
-		return nil
+	if st, _ := readDaemonState(dir); !runnerSupervisorRunning(st) || st.Pid == os.Getpid() {
+		stopOrphanRunnerWorker(dir)
+		if err := runSupervisor(cmd); err != nil {
+			return err
+		}
 	}
-	stopOrphanRunnerWorker(dir)
-	return runSupervisor(cmd)
+	// Nobody reads this output. The result only tells the framework, and through
+	// it launchd, that the command ended well.
+	cmd.SetOut(io.Discard)
+	return output.StoreResult(cmd.Context(), output.Success(map[string]any{"status": "ok"}))
 }
 
 // stopOrphanRunnerWorker ends a worker whose supervisor was killed.
