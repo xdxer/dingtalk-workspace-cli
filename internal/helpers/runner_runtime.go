@@ -336,6 +336,9 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 		return err
 	}
 	w.fwd = fwd
+	if f, ok := fwd.(*orcaForwarder); ok {
+		f.followUp = w.notifiesOwner
+	}
 	var stopDelivery context.CancelFunc
 	w.deliveryCtx, stopDelivery = context.WithCancel(context.Background())
 	registered := false
@@ -1512,6 +1515,9 @@ func (w *runnerWorker) forwardBotTurn(
 		return "", "", errRunnerResumeStrictFailed
 	}
 	lockKey := "bot:" + route.BotID
+	if route.NewSession {
+		lockKey += ":" + task.TaskID // a new chat waits for no other
+	}
 	release, err := w.turns.acquire(ctx, lockKey)
 	if err != nil {
 		return "", "", err

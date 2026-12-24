@@ -852,8 +852,8 @@ func TestCrossPlatformCoverageRunnerOrcaBotMultiReplyDoesNotSettleOnAck(t *testi
 			if len(client.completes) != 1 || client.completes[0].Status != "completed" {
 				t.Fatalf("complete = %+v\n%s", client.completes, o.log())
 			}
-			if client.completes[0].OutputText != "本周周报最终正文" {
-				t.Fatalf("expected final answer, got %q (mistook ack for final reply!)", client.completes[0].OutputText)
+			if client.completes[0].OutputText != "收到，正在整理本周工作...\n\n本周周报最终正文" {
+				t.Fatalf("expected the ack and the final answer, got %q", client.completes[0].OutputText)
 			}
 		})
 	}
@@ -1887,7 +1887,7 @@ func TestCrossPlatformCoverageRunnerOrcaBotsEdgeCoverage(t *testing.T) {
 		if _, _, ok := fProbe.probeBotChatShow(context.Background(), "c1"); ok {
 			t.Fatal("malformed agent show must fail")
 		}
-		if obs := fProbe.probeBotChatObservation(context.Background(), "c1"); obs != botChatObsWorking {
+		if obs, _ := fProbe.probeBotChatObservation(context.Background(), "c1"); obs != botChatObsWorking {
 			t.Fatalf("agent show working fallback = %q", obs)
 		}
 
@@ -2349,6 +2349,22 @@ func TestCrossPlatformCoverageRunnerOrcaBotsWorkerAndRuntimeEdges(t *testing.T) 
 			t.Fatalf("forwardDefaultBotTask canceled err = %v", err)
 		}
 
+		// While the Bot works on another task, only a new chat gets past the queue.
+		release, err := wBot.turns.acquire(t.Context(), "bot:b1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, newSession := range []bool{true, false} {
+			brief, cancelBrief := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			route := &runnerOrcaBotRoute{Kind: "orca_bot", BotID: "b1", NewSession: newSession}
+			_, _, err := wBot.forwardBotTurn(brief, "k", "orca-bot:other:c1", route, "hi", runnerClaimedTask{TaskID: "t2"}, nil)
+			cancelBrief()
+			if waited := errors.Is(err, context.DeadlineExceeded); waited == newSession {
+				t.Fatalf("newSession=%t err=%v", newSession, err)
+			}
+		}
+		release()
+
 		// Stateless forwarder (s.mu == nil) rejects resume in both forwardBotTurn and forwardDefaultBotTask
 		fStateless := &orcaForwarder{bin: "orca", bot: "b1"}
 		wStateless := &runnerWorker{fwd: fStateless}
@@ -2462,4 +2478,193 @@ func TestCrossPlatformCoverageRunnerOrcaBotsWorkerAndRuntimeEdges(t *testing.T) 
 			t.Fatalf("capturedSubjects = %v, want [help 排查, 小钉任务]", capturedSubjects)
 		}
 	})
+}
+
+const (
+	orcaTestSilentChat = `{"state":"done","entries":[{"kind":"message","role":"user","text":"查一下"},{"kind":"message","role":"assistant","text":"NO_REPLY"}]}`
+	orcaTestIdleShow   = `{"places":[{"state":"done"}]}`
+	orcaTestBusyShow   = `{"places":[{"state":"working"}]}`
+	orcaTestNoAnswer   = `{"messages":[{"id":"n1","sequence":1,"type":"status","thread_id":"r1","from_handle":"orca_session_id:c1","body":"66 ended its turn without answering your question, so do it yourself."}]}`
+	orcaTestFollowUp   = "还在处理，有结果会直接发给你，不用再问。"
+)
+
+func orcaTestInbox(rows ...string) string { return `{"messages":[` + strings.Join(rows, ",") + `]}` }
+
+func orcaTestAnswer(sequence int, request, body string) string {
+	return fmt.Sprintf(`{"id":"m%d","sequence":%d,"type":"status","thread_id":%q,"from_handle":"orca_session_id:c1","payload":%q,"body":%q}`,
+		sequence, sequence, request, fmt.Sprintf(`{"requestId":%q,"botAnswer":{}}`, request), body)
+}
+
+// The main Bot often hands work to another agent: its turn ends with NO_REPLY
+// and the answer is mailed only after that agent wakes it.
+func TestCrossPlatformCoverageBotWaitingForAnotherAgent(t *testing.T) {
+	testseam.Swap(t, &orcaBotRoutePollInterval, time.Millisecond)
+	testseam.Swap(t, &orcaBotHealthCheckEvery, 1)
+	testseam.Swap(t, &orcaBotDoneGraceChecks, 2)
+	testseam.Swap(t, &orcaBotAnswerSettleChecks, 1)
+
+	wait := func(ctx context.Context, f *orcaForwarder) (string, error) {
+		f.followUp = func() bool { return true }
+		f.lateAnswers.Store("r1", &orcaLateAnswer{Terminal: "term_1", BotID: "b1", BotName: "66", Chat: "c1", Title: "查一下", waiting: true})
+		reply, _, err := f.waitRunnerBot(ctx, "term_1", "b1", "r1", "c1", nil)
+		return reply, err
+	}
+	kept := func(f *orcaForwarder) *orcaLateAnswer {
+		late, ok := f.lateAnswers.Load("r1")
+		if !ok {
+			return nil
+		}
+		return late.(*orcaLateAnswer)
+	}
+	silent := []orcaStep{orcaOK("orchestration inbox", orcaTestNoAnswer), orcaOK("agent read", orcaTestSilentChat), orcaOK("agent show", orcaTestBusyShow)}
+
+	t.Run("silence hands the task off", func(t *testing.T) {
+		f := scriptedOrca(t, append(append([]orcaStep{orcaOK("orchestration inbox", orcaTestInbox()), orcaOK("agent read", `{"state":"working","entries":[]}`)}, silent...), silent...)...)
+		if reply, err := wait(t.Context(), f); err != nil || reply != orcaTestFollowUp {
+			t.Fatalf("hand-off = (%q, %v)", reply, err)
+		}
+		if late := kept(f); late == nil || late.waiting || late.Delivered != 0 || late.UntilMs == 0 {
+			t.Fatalf("late = %+v", late)
+		}
+	})
+
+	t.Run("the answer soon follows by itself", func(t *testing.T) {
+		answer := orcaTestInbox(orcaTestAnswer(2, "r1", "查完了：8 份"))
+		f := scriptedOrca(t, append(silent[:3:3], orcaOK("orchestration inbox", answer), silent[1], orcaOK("agent show", orcaTestIdleShow), orcaOK("orchestration inbox", answer))...)
+		if reply, err := wait(t.Context(), f); err != nil || reply != "查完了：8 份" {
+			t.Fatalf("answer = (%q, %v)", reply, err)
+		}
+		if late := kept(f); late == nil || late.Delivered != 2 {
+			t.Fatalf("late = %+v", late)
+		}
+	})
+
+	t.Run("a first part does not wait for the command that is still running", func(t *testing.T) {
+		part := orcaOK("orchestration inbox", orcaTestInbox(orcaTestAnswer(2, "r1", "一共 5 份")))
+		spoke := orcaOK("agent read", `{"state":"done","entries":[{"kind":"message","role":"assistant","text":"第一句发了，等 60 秒再发第二句"}]}`)
+		f := scriptedOrca(t, part, spoke, silent[2], part, spoke, silent[2])
+		if reply, err := wait(t.Context(), f); err != nil || reply != "一共 5 份\n\n（"+orcaTestFollowUp+"）" {
+			t.Fatalf("first part = (%q, %v)", reply, err)
+		}
+		if late := kept(f); late == nil || late.Delivered != 2 {
+			t.Fatalf("late = %+v", late)
+		}
+	})
+
+	t.Run("a Bot that ended with ordinary words is not waiting", func(t *testing.T) {
+		testseam.Swap(t, &orcaBotDoneGraceChecks, 1)
+		spoke := orcaOK("agent read", `{"state":"done","entries":[{"kind":"message","role":"assistant","text":"我不确定你要什么"}]}`)
+		f := scriptedOrca(t, silent[0], spoke, orcaOK("agent show", orcaTestIdleShow), silent[0])
+		_, err := wait(t.Context(), f)
+		requireOrcaError(t, err, orcaCodeBotTurnFailed, true)
+		if kept(f) != nil {
+			t.Fatal("a failed request has nothing to follow")
+		}
+	})
+
+	t.Run("just before the deadline", func(t *testing.T) {
+		soon, cancel := context.WithTimeout(t.Context(), orcaFollowUpMargin/2)
+		defer cancel()
+		f := scriptedOrca(t)
+		if reply, err := wait(soon, f); err != nil || reply != orcaTestFollowUp {
+			t.Fatalf("hand-off = (%q, %v)", reply, err)
+		}
+
+		testseam.Swap(t, &orcaFollowUpMargin, 10*time.Second)
+		ack := orcaTestInbox(orcaTestAnswer(3, "r1", "收到，开始查"))
+		f = scriptedOrca(t, orcaOK("orchestration inbox", ack), orcaOK("agent read", `{"state":"working","entries":[]}`))
+		later, cancelLater := context.WithTimeout(t.Context(), 10*time.Second+200*time.Millisecond)
+		defer cancelLater()
+		testseam.Swap(t, &orcaBotRoutePollInterval, 300*time.Millisecond)
+		if reply, err := wait(later, f); err != nil || reply != "收到，开始查\n\n（"+orcaTestFollowUp+"）" {
+			t.Fatalf("hand-off = (%q, %v)", reply, err)
+		}
+		if late := kept(f); late == nil || late.Delivered != 3 {
+			t.Fatalf("late = %+v", late)
+		}
+	})
+
+	t.Run("called off", func(t *testing.T) {
+		calledOff, cancel := context.WithCancel(t.Context())
+		cancel()
+		f := scriptedOrca(t)
+		_, err := wait(calledOff, f)
+		requireOrcaError(t, err, orcaCodeWaitCancelled, true)
+		if kept(f) != nil {
+			t.Fatal("a request the owner called off is not followed")
+		}
+	})
+
+	t.Run("without notifications nothing is promised", func(t *testing.T) {
+		f := scriptedOrca(t, silent[0], silent[0])
+		_, _, err := f.waitRunnerBot(t.Context(), "term_1", "b1", "r1", "c1", nil)
+		requireOrcaError(t, err, orcaCodeBotTurnFailed, true)
+
+		// It waits as long as before for both parts.
+		part := orcaOK("orchestration inbox", orcaTestInbox(orcaTestAnswer(2, "r1", "一共 5 份")))
+		both := orcaOK("orchestration inbox", orcaTestInbox(orcaTestAnswer(2, "r1", "一共 5 份"), orcaTestAnswer(3, "r1", "两分钟到了")))
+		f = scriptedOrca(t, part, silent[1], silent[2], part, silent[1], silent[2], part, silent[1], silent[2],
+			both, silent[1], orcaOK("agent show", orcaTestIdleShow), both)
+		if reply, _, err := f.waitRunnerBot(t.Context(), "term_1", "b1", "r1", "c1", nil); err != nil || reply != "一共 5 份\n\n两分钟到了" {
+			t.Fatalf("reply = (%q, %v)", reply, err)
+		}
+	})
+}
+
+func TestCrossPlatformCoverageAnswersAfterTheWait(t *testing.T) {
+	w := &runnerWorker{binding: runnerBinding{BindingID: "lr-1"}}
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	ledger := newOrcaNotifyLedgerState()
+	sent := func(f *orcaForwarder) []string {
+		t.Helper()
+		if w.queueLateAnswers(t.Context(), f, ledger, runnerNow().UnixMilli()) {
+			w.persistOrcaNotifyLedger(path, ledger)
+		}
+		ledger = loadOrcaNotifyLedger(path) // as after a restart
+		var got []string
+		for id, item := range ledger.Pending {
+			req := item.Request
+			if id != req.EventID || req.BotName != "66" || req.ChatID != "c1" || req.Kind != runnerNotifyKindBotReport || req.BindingID != "lr-1" {
+				t.Fatalf("request = %+v", req)
+			}
+			got = append(got, req.Title+"："+req.Summary)
+		}
+		slices.Sort(got)
+		clear(ledger.Pending)
+		w.persistOrcaNotifyLedger(path, ledger)
+		return got
+	}
+	until := runnerNow().Add(time.Hour).UnixMilli()
+	late := func(title string, delivered int64) *orcaLateAnswer {
+		return &orcaLateAnswer{Terminal: "term_1", BotID: "b1", BotName: "66", Chat: "c1", Title: title, Delivered: delivered, UntilMs: until}
+	}
+
+	inbox := orcaTestInbox(orcaTestAnswer(9, "r3", "还在等"), orcaTestAnswer(8, "r2", "补充：已合并"), orcaTestAnswer(7, "r2", "NO_REPLY"),
+		orcaTestAnswer(6, "r2", "CI 过了"), orcaTestAnswer(5, "r1", "两分钟到了"), orcaTestAnswer(4, "r1", "一共 5 份"), orcaTestAnswer(3, "other", "无关"))
+	f := scriptedOrca(t, orcaFailure("orchestration inbox", "runtime_unavailable"), orcaOK("orchestration inbox", inbox), orcaOK("orchestration inbox", inbox),
+		orcaOK("orchestration inbox", orcaTestInbox(orcaTestAnswer(10, "r2", "NO_REPLY"))))
+	f.lateAnswers.Store("r1", late("数文档", 4))
+	f.lateAnswers.Store("r2", late("看 CI", 0))
+	stillWaited := late("还没结束", 0)
+	stillWaited.waiting = true
+	f.lateAnswers.Store("r3", stillWaited)
+	expired := late("太久了", 0)
+	expired.UntilMs = 1
+	f.lateAnswers.Store("r4", expired)
+
+	if got := sent(f); len(got) != 0 {
+		t.Fatalf("unreadable inbox: %v", got)
+	}
+	if got := sent(f); !slices.Equal(got, []string{"数文档：两分钟到了", "看 CI：CI 过了\n\n补充：已合并"}) {
+		t.Fatalf("late answers = %v", got)
+	}
+	if got := sent(f); len(got) != 0 {
+		t.Fatalf("sent twice: %v", got)
+	}
+	if got := sent(f); len(got) != 0 {
+		t.Fatalf("NO_REPLY is not a result: %v", got)
+	}
+	if _, waiting := f.lateAnswers.Load("r3"); !waiting || len(ledger.LateAnswers) != 2 {
+		t.Fatalf("late = %v", ledger.LateAnswers)
+	}
 }

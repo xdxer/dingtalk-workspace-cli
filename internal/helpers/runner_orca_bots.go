@@ -19,9 +19,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +58,8 @@ var (
 	orcaBotIDPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	orcaBotRoutePollInterval   = time.Second
 	orcaBotHealthCheckEvery    = 5
+	orcaLateAnswerWindow       = 24 * time.Hour
+	orcaFollowUpMargin         = 20 * time.Second
 	orcaBotDoneGraceChecks     = 6
 	orcaBotAnswerSettleChecks  = 2
 	orcaBotUnknownObsMaxChecks = 4
@@ -566,7 +570,8 @@ func (f *orcaForwarder) forwardRunnerBot(
 	ctx, cancel := applyTimeout(ctx, f.timeout)
 	defer cancel()
 
-	if _, err := f.lookupLocalBot(ctx, botID); err != nil {
+	bot, err := f.lookupLocalBot(ctx, botID)
+	if err != nil {
 		return "", "", err
 	}
 	terminal, err := f.botMailbox(ctx)
@@ -622,6 +627,11 @@ func (f *orcaForwarder) forwardRunnerBot(
 		actualChat = admittedChat
 	}
 
+	title := subject
+	if strings.TrimSpace(sessionTitle) == "" {
+		title = sanitizeOrcaBotText(firstNonEmptyLine(text), orcaNotifyChatTitleMaxRunes)
+	}
+	f.lateAnswers.Store(requestID, &orcaLateAnswer{Terminal: terminal, BotID: botID, BotName: bot.Name, Chat: actualChat, Title: title, waiting: true})
 	reply, session, err := f.waitRunnerBot(ctx, terminal, botID, requestID, actualChat, emit)
 	if session != "" && (actualChat == "" || actualChat == "new") {
 		actualChat = session
@@ -734,6 +744,7 @@ type orcaBotInboxResult struct {
 	noticeCode     string
 	noticeSession  string
 	noticeDetail   string
+	noticeNoAnswer bool // the turn ended without an answer; one may still follow
 }
 
 func classifyOrcaBotNotice(body string) (code, detail string, terminal bool) {
@@ -766,27 +777,45 @@ func classifyOrcaBotNotice(body string) (code, detail string, terminal bool) {
 // checkBotInboxOnce scans the shared mailbox terminal (`ORDER BY sequence DESC`
 // in Orca) and extracts the newest `botAnswer` for requestID as well as any
 // host-authored failure/drop notice for the same thread.
-func (f *orcaForwarder) checkBotInboxOnce(ctx context.Context, terminal, requestID, chat string) (orcaBotInboxResult, bool) {
+type orcaBotInboxRow struct {
+	ID       string  `json:"id"`
+	Sequence int64   `json:"sequence"`
+	Type     string  `json:"type"`
+	ThreadID string  `json:"thread_id"`
+	From     string  `json:"from_handle"`
+	Payload  string  `json:"payload"`
+	Body     *string `json:"body"`
+}
+
+func (f *orcaForwarder) readBotInbox(ctx context.Context, terminal string) ([]orcaBotInboxRow, bool) {
 	callCtx, cancel := context.WithTimeout(ctx, orcaShortCallTimeout)
 	defer cancel()
 	args := []string{"orchestration", "inbox", "--terminal", terminal, "--full", "--limit", strconv.Itoa(orcaBotInboxLimit)}
 	res := f.call(callCtx, args)
 	var inbox struct {
-		Messages []struct {
-			ID       string  `json:"id"`
-			Sequence int64   `json:"sequence"`
-			Type     string  `json:"type"`
-			ThreadID string  `json:"thread_id"`
-			From     string  `json:"from_handle"`
-			Payload  string  `json:"payload"`
-			Body     *string `json:"body"`
-		} `json:"messages"`
+		Messages []orcaBotInboxRow `json:"messages"`
 	}
 	if res.runErr != nil || !res.parsed || !res.env.OK || json.Unmarshal(res.env.Result, &inbox) != nil || inbox.Messages == nil {
+		return nil, false
+	}
+	return inbox.Messages, true
+}
+
+func (f *orcaForwarder) checkBotInboxOnce(ctx context.Context, terminal, requestID, chat string) (orcaBotInboxResult, bool) {
+	rows, ok := f.readBotInbox(ctx, terminal)
+	if !ok {
 		return orcaBotInboxResult{}, false
 	}
+	return matchBotInbox(rows, requestID, chat, 0), true
+}
+
+// matchBotInbox returns the newest answer to one request, preceded by the text
+// of the earlier ones: a Bot may answer in parts. Answers up to the sequence
+// `after` are left out.
+func matchBotInbox(rows []orcaBotInboxRow, requestID, chat string, after int64) orcaBotInboxResult {
 	var out orcaBotInboxResult
-	for _, row := range inbox.Messages {
+	parts := map[int64]string{}
+	for _, row := range rows {
 		rawSession, ok := strings.CutPrefix(row.From, orcaSessionAddressPrefix)
 		session := normalizeOrcaBotChatID(rawSession)
 		if row.Type != "status" || row.ThreadID != requestID || !ok || session == "" || (chat != "" && chat != "new" && chat != session) {
@@ -801,6 +830,12 @@ func (f *orcaForwarder) checkBotInboxOnce(ctx context.Context, terminal, request
 				msgID:    strings.TrimSpace(row.ID),
 				sequence: row.Sequence,
 				session:  session,
+			}
+			if row.Sequence > 0 && row.Sequence <= after {
+				continue
+			}
+			if row.Body != nil && row.Sequence > 0 && strings.TrimSpace(*row.Body) != "" && !isOrcaNoReplyText(*row.Body) {
+				parts[row.Sequence] = strings.TrimSpace(*row.Body)
 			}
 			if row.Body == nil {
 				cand.unusable = true
@@ -827,11 +862,45 @@ func (f *orcaForwarder) checkBotInboxOnce(ctx context.Context, terminal, request
 					out.noticeCode = code
 					out.noticeSession = session
 					out.noticeDetail = detail
+					out.noticeNoAnswer = strings.Contains(*row.Body, "ended its turn without answering")
 				}
 			}
 		}
 	}
-	return out, true
+	if len(parts) > 1 && !out.answer.unusable {
+		var texts []string
+		for _, sequence := range slices.Sorted(maps.Keys(parts)) {
+			if text := parts[sequence]; !slices.Contains(texts, text) {
+				texts = append(texts, text)
+			}
+		}
+		out.answer.reply = strings.Join(texts, "\n\n")
+	}
+	return out
+}
+
+// orcaLateAnswer is a request the runner no longer waits for. The Bot may still
+// answer it, or add to the answer it gave; the notify loop sends that on.
+type orcaLateAnswer struct {
+	Terminal  string `json:"terminal"`
+	BotID     string `json:"botId"`
+	BotName   string `json:"botName,omitempty"`
+	Chat      string `json:"chat"`
+	Title     string `json:"title"`
+	Delivered int64  `json:"delivered,omitempty"` // inbox sequence the owner already has
+	UntilMs   int64  `json:"untilMs"`
+	waiting   bool   // the task still waits for this answer itself
+}
+
+// endWait passes a request on to the notify loop, or forgets it.
+func (f *orcaForwarder) endWait(requestID string, follow bool, delivered int64) {
+	kept, ok := f.lateAnswers.LoadAndDelete(requestID)
+	if !ok || !follow {
+		return
+	}
+	late := *kept.(*orcaLateAnswer)
+	late.waiting, late.Delivered, late.UntilMs = false, delivered, runnerNow().Add(orcaLateAnswerWindow).UnixMilli()
+	f.lateAnswers.Store(requestID, &late)
 }
 
 type botChatObsKind string
@@ -843,6 +912,9 @@ const (
 	botChatObsWaitingInput      botChatObsKind = "waiting_input"
 	botChatObsWaitingUnknown    botChatObsKind = "waiting"
 	botChatObsDone              botChatObsKind = "done"
+	// The turn ended with NO_REPLY: the Bot has either answered by mail or is
+	// waiting for another agent's mail to wake it.
+	botChatObsDoneSilent        botChatObsKind = "done_silent"
 	botChatObsSettledNonSuccess botChatObsKind = "settled_non_success"
 )
 
@@ -869,6 +941,8 @@ func (f *orcaForwarder) probeBotChatRead(ctx context.Context, chatID string) bot
 		State   string `json:"state"`
 		Entries []struct {
 			Kind    string `json:"kind"`
+			Role    string `json:"role"`
+			Text    string `json:"text"`
 			Pending bool   `json:"pending"`
 		} `json:"entries"`
 	}
@@ -894,6 +968,14 @@ func (f *orcaForwarder) probeBotChatRead(ctx context.Context, chatID string) bot
 	case "working":
 		return botChatObsWorking
 	case "done":
+		for i := len(out.Entries) - 1; i >= 0; i-- {
+			if e := out.Entries[i]; strings.TrimSpace(e.Text) != "" {
+				if strings.EqualFold(strings.TrimSpace(e.Role), "assistant") && isOrcaNoReplyText(e.Text) {
+					return botChatObsDoneSilent
+				}
+				break
+			}
+		}
 		return botChatObsDone
 	case "":
 		// Missing state alone is inconclusive. Only a trailing error is
@@ -942,23 +1024,26 @@ func (f *orcaForwarder) probeBotChatShow(ctx context.Context, chatID string) (st
 
 // Only agent read can confirm success. agent show also reports done after
 // failures and cancellations, so use it only to detect ongoing work.
-func (f *orcaForwarder) probeBotChatObservation(ctx context.Context, chatID string) botChatObsKind {
-	obs := f.probeBotChatRead(ctx, chatID)
+// probeBotChatObservation also reports whether the Bot's turn has ended. Orca
+// still calls such a chat working while a command the Bot left behind runs.
+func (f *orcaForwarder) probeBotChatObservation(ctx context.Context, chatID string) (obs botChatObsKind, turnEnded bool) {
+	obs = f.probeBotChatRead(ctx, chatID)
 	if obs.isActive() {
-		return obs
+		return obs, false
 	}
+	turnEnded = obs == botChatObsDone || obs == botChatObsDoneSilent
 	showState, _, showOK := f.probeBotChatShow(ctx, chatID)
 	if showOK {
 		switch showState {
 		case "working":
-			return botChatObsWorking
+			return botChatObsWorking, turnEnded
 		case "blocked", "waiting":
 			// Without a confirmed pending approval or question entry from `agent read`,
 			// report an unknown waiting state instead of fabricating permission approval.
-			return botChatObsWaitingUnknown
+			return botChatObsWaitingUnknown, turnEnded
 		}
 	}
-	return obs
+	return obs, turnEnded
 }
 
 func sameBotAnswer(a, b orcaBotAnswer) bool {
@@ -998,7 +1083,35 @@ func (f *orcaForwarder) waitRunnerBot(
 		doneSettleChecks       = 0
 		nonSuccessSettleChecks = 0
 		unknownObsChecks       = 0
+
+		pendingChecks = 0
+		followUp      = f.followUp != nil && f.followUp()
+		follow        = false
 	)
+	defer func() { f.endWait(requestID, follow, latestAnswer.sequence) }()
+
+	// handOff ends the task before the Bot is done. The answer follows by itself.
+	handOff := func() (string, string, error) {
+		follow = true
+		text := "还在处理，有结果会直接发给你，不用再问。"
+		if hasAnswer && !latestAnswer.unusable {
+			text = latestAnswer.reply + "\n\n（" + text + "）"
+		}
+		return text, chat, nil
+	}
+	// moreToCome says that the Bot's turn is over but its work is not.
+	moreToCome := func(obs botChatObsKind, turnEnded bool) bool {
+		if !followUp || !turnEnded || (obs != botChatObsWorking && (obs != botChatObsDoneSilent || hasAnswer)) {
+			pendingChecks = 0
+			return false
+		}
+		pendingChecks++
+		return pendingChecks >= orcaBotDoneGraceChecks
+	}
+	var handOffAt time.Time
+	if deadline, ok := ctx.Deadline(); ok && followUp {
+		handOffAt = deadline.Add(-orcaFollowUpMargin)
+	}
 
 	stopOrTimeout := func() error {
 		if errors.Is(ctx.Err(), context.Canceled) {
@@ -1067,10 +1180,15 @@ func (f *orcaForwarder) waitRunnerBot(
 		if ans.unusable {
 			return "", ans.session, &orcaTurnError{Code: orcaCodeReplyUnreadable, Submitted: true, Detail: "无法读取 Orca Bot 回复"}
 		}
+		follow = followUp // the Bot may add something
 		return ans.reply, ans.session, nil
 	}
 
 	for ctx.Err() == nil {
+		// A Bot that waits for its owner keeps the message that says so.
+		if !handOffAt.IsZero() && waitKind == "" && runnerNow().After(handOffAt) {
+			return handOff()
+		}
 		res, ok := f.checkBotInboxOnce(ctx, terminal, requestID, chat)
 		if !ok {
 			if ctx.Err() != nil {
@@ -1085,7 +1203,9 @@ func (f *orcaForwarder) waitRunnerBot(
 			if res.hasAnswer {
 				observeAnswer(res.answer)
 			}
-			if res.hasNotice && (!hasAnswer || (res.noticeSequence > 0 && res.noticeSequence > latestAnswer.sequence)) {
+			// Orca also says "ended without answering" of a Bot that waits for others.
+			if res.hasNotice && !(res.noticeNoAnswer && followUp && !hasAnswer) &&
+				(!hasAnswer || (res.noticeSequence > 0 && res.noticeSequence > latestAnswer.sequence)) {
 				// Confirm with one immediate final inbox read in case a newer botAnswer landed simultaneously.
 				finalRes, finalOK := f.checkBotInboxOnce(ctx, terminal, requestID, chat)
 				if !finalOK || !finalRes.hasAnswer || (res.noticeSequence > 0 && finalRes.answer.sequence <= res.noticeSequence) ||
@@ -1107,9 +1227,15 @@ func (f *orcaForwarder) waitRunnerBot(
 			// plus a verified final confirmation inbox read. Non-success settlement,
 			// persistent unknown state, or failed final inbox reads must NEVER deliver
 			// a cached reply as completed.
-			obs := f.probeBotChatObservation(ctx, chat)
+			obs, turnEnded := f.probeBotChatObservation(ctx, chat)
 			if ctx.Err() != nil {
 				return "", chat, stopOrTimeout()
+			}
+			if moreToCome(obs, turnEnded) {
+				return handOff()
+			}
+			if obs == botChatObsDoneSilent {
+				obs = botChatObsDone
 			}
 			applyObservation(obs)
 			switch {
@@ -1168,13 +1294,19 @@ func (f *orcaForwarder) waitRunnerBot(
 				}
 			}
 		} else if polls == 2 || (orcaBotHealthCheckEvery > 0 && polls%orcaBotHealthCheckEvery == 0) {
-			obs := f.probeBotChatObservation(ctx, chat)
+			obs, turnEnded := f.probeBotChatObservation(ctx, chat)
 			if ctx.Err() != nil {
 				return "", chat, stopOrTimeout()
 			}
+			if moreToCome(obs, turnEnded) {
+				return handOff()
+			}
+			if obs == botChatObsDoneSilent && !followUp {
+				obs = botChatObsDone
+			}
 			applyObservation(obs)
 			if obs == botChatObsDone || obs == botChatObsSettledNonSuccess {
-				if sawActive || (obs == botChatObsSettledNonSuccess && polls >= 2) {
+				if sawActive || res.noticeNoAnswer || (obs == botChatObsSettledNonSuccess && polls >= 2) {
 					settledNoAnswerCount++
 					if settledNoAnswerCount >= orcaBotDoneGraceChecks {
 						finalRes, finalOK := f.checkBotInboxOnce(ctx, terminal, requestID, chat)

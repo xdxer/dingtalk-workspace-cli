@@ -299,9 +299,10 @@ func TestCrossPlatformCoverageBuildAutomationRunNotifyRequest(t *testing.T) {
 		t.Fatalf("unexpected completed request: %+v", reqDone)
 	}
 
-	// Internal markers never reach the owner; a marker on its own falls back to the default text.
+	// Internal markers never reach the owner; a run with nothing else to say is not reported.
 	for content, want := range map[string]string{
-		"<!-- GOAL_COMPLETE -->":                       "任务已完成，可在 Orca 中查看完整记录。",
+		"<!-- GOAL_COMPLETE -->": "",
+		"NO_REPLY":               "",
 		"3 PRs merged.\n\n<!-- GOAL_COMPLETE -->":      "3 PRs merged.",
 		"<!-- goal\nCOMPLETE -->\nDone, x < 3 --> ok.": "Done, x < 3 --> ok.",
 	} {
@@ -309,8 +310,21 @@ func TestCrossPlatformCoverageBuildAutomationRunNotifyRequest(t *testing.T) {
 		req, ok := buildAutomationRunNotifyRequest("b1", bot, auto, orcaAutomationRunRecord{
 			ID: "run-marker", Trigger: "scheduled", Status: "completed", OutputSnapshot: snapshot,
 		}, nowMs)
-		if !ok || req.Summary != want {
+		if ok != (want != "") || req.Summary != want {
 			t.Fatalf("content %q: summary = %q, want %q", content, req.Summary, want)
+		}
+	}
+	for name, want := range map[string]string{
+		bot.Name + " · 每日自评": "每日自评",
+		bot.Name + "：每日自评":   "每日自评",
+		bot.Name + "号线巡检":    bot.Name + "号线巡检",
+		bot.Name:             bot.Name,
+	} {
+		req, _ := buildAutomationRunNotifyRequest("b1", bot, orcaAutomationRecord{ID: "auto-1", Name: name}, orcaAutomationRunRecord{
+			ID: "run-name", Trigger: "scheduled", Status: "completed", OutputSnapshot: json.RawMessage(`"ok"`),
+		}, nowMs)
+		if req.Title != want {
+			t.Fatalf("name %q: title = %q, want %q", name, req.Title, want)
 		}
 	}
 
@@ -325,16 +339,17 @@ func TestCrossPlatformCoverageBuildAutomationRunNotifyRequest(t *testing.T) {
 		t.Fatalf("empty object outputSnapshot = %q", got)
 	}
 
-	// Completed fallback summary + fallback title from run + fallback chat from automation.bot.chat + occurredAt fallback.
+	// Fallback title from run + fallback chat from automation.bot.chat + occurredAt fallback.
 	autoNoName := auto
 	autoNoName.Name = ""
 	reqDoneFallback, ok := buildAutomationRunNotifyRequest("b1", bot, autoNoName, orcaAutomationRunRecord{
-		ID:      "run-2",
-		Title:   "Run Title",
-		Trigger: "event",
-		Status:  "completed",
+		ID:             "run-2",
+		Title:          "Run Title",
+		Trigger:        "event",
+		Status:         "completed",
+		OutputSnapshot: json.RawMessage(`"ok"`),
 	}, nowMs)
-	if !ok || reqDoneFallback.Title != "Run Title" || reqDoneFallback.ChatID != "fallback-chat" || reqDoneFallback.OccurredAtMs != nowMs || reqDoneFallback.Summary == "" {
+	if !ok || reqDoneFallback.Title != "Run Title" || reqDoneFallback.ChatID != "fallback-chat" || reqDoneFallback.OccurredAtMs != nowMs || reqDoneFallback.Summary != "ok" {
 		t.Fatalf("unexpected completed fallback: %+v", reqDoneFallback)
 	}
 

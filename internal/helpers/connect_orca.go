@@ -168,6 +168,8 @@ type orcaForwarder struct {
 	privateDiagnostics bool
 	sessions           *opencodeSessions // convID→orca session id; nil = stateless
 	launchMu           sync.Mutex
+	followUp           func() bool // answers after the wait reach the owner; nil = no
+	lateAnswers        sync.Map    // requestID→*orcaLateAnswer, taken over by the notify loop
 }
 
 func newOrcaForwarder(bin string, env []string, timeout time.Duration, opts connectAgentOptions, clientID string) (forwarder, error) {

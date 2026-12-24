@@ -294,6 +294,7 @@ type orcaNotifyLedgerState struct {
 	OwnerClosed           map[string]int64                  `json:"ownerClosed,omitempty"`
 	PausedBots            map[string]bool                   `json:"pausedBots,omitempty"`
 	Pending               map[string]*orcaNotifyPendingItem `json:"pending,omitempty"`
+	LateAnswers           map[string]*orcaLateAnswer        `json:"lateAnswers,omitempty"`
 }
 
 func newOrcaNotifyLedgerState() *orcaNotifyLedgerState {
@@ -303,6 +304,7 @@ func newOrcaNotifyLedgerState() *orcaNotifyLedgerState {
 		OwnerClosed: make(map[string]int64),
 		PausedBots:  make(map[string]bool),
 		Pending:     make(map[string]*orcaNotifyPendingItem),
+		LateAnswers: make(map[string]*orcaLateAnswer),
 	}
 }
 
@@ -331,6 +333,9 @@ func loadOrcaNotifyLedger(path string) *orcaNotifyLedgerState {
 	}
 	if loaded.Pending == nil {
 		loaded.Pending = make(map[string]*orcaNotifyPendingItem)
+	}
+	if loaded.LateAnswers == nil {
+		loaded.LateAnswers = make(map[string]*orcaLateAnswer)
 	}
 	return &loaded
 }
@@ -1218,6 +1223,12 @@ func buildAutomationRunNotifyRequest(
 	if title == "" {
 		title = sanitizeOrcaBotText(run.Title, orcaNotifyTitleMaxRunes)
 	}
+	// The message already starts with the Bot's name.
+	if rest, ok := strings.CutPrefix(title, bot.Name); ok && bot.Name != "" {
+		if trimmed := strings.TrimLeft(rest, " ·:：-—|"); trimmed != rest && trimmed != "" {
+			title = trimmed
+		}
+	}
 
 	var eventID, kind, summary, waitingOn string
 	switch status {
@@ -1225,8 +1236,8 @@ func buildAutomationRunNotifyRequest(
 		kind = runnerNotifyKindAutomationCompleted
 		eventID = fmt.Sprintf("auto:%s:%s:completed", auto.ID, runID)
 		summary = sanitizeOrcaNotifyMultiline(extractOrcaRunTextField(run.OutputSnapshot), orcaNotifySummaryMaxRunes)
-		if summary == "" {
-			summary = "任务已完成，可在 Orca 中查看完整记录。"
+		if summary == "" || isOrcaNoReplyText(summary) {
+			return runnerNotifyRequest{}, false // the Bot had nothing to tell the owner
 		}
 	case "dispatch_failed":
 		kind = runnerNotifyKindAutomationFailed
@@ -1868,6 +1879,49 @@ func proactiveNotifyChatOrderKey(req runnerNotifyRequest) string {
 	return strings.TrimSpace(req.BotID) + "\x00" + chatID
 }
 
+// queueLateAnswers sends on what Bots answered after their task had ended. The
+// owner was promised these, so a paused Bot or a first scan does not hold them back.
+func (w *runnerWorker) queueLateAnswers(ctx context.Context, f *orcaForwarder, ledger *orcaNotifyLedgerState, nowMs int64) (changed bool) {
+	f.lateAnswers.Range(func(id, kept any) bool {
+		if late := kept.(*orcaLateAnswer); !late.waiting && f.lateAnswers.CompareAndDelete(id, kept) {
+			ledger.LateAnswers[id.(string)] = late
+			changed = true
+		}
+		return true
+	})
+	inboxes := map[string][]orcaBotInboxRow{}
+	for id, late := range ledger.LateAnswers {
+		if late == nil || nowMs > late.UntilMs {
+			delete(ledger.LateAnswers, id)
+			changed = true
+			continue
+		}
+		rows, read := inboxes[late.Terminal]
+		if !read {
+			rows, _ = f.readBotInbox(ctx, late.Terminal) // a failed read is retried in the next cycle
+			inboxes[late.Terminal] = rows
+		}
+		found := matchBotInbox(rows, id, late.Chat, late.Delivered)
+		if !found.hasAnswer || found.answer.unusable {
+			continue
+		}
+		late.Delivered = found.answer.sequence
+		changed = true
+		text := sanitizeOrcaNotifyMultiline(found.answer.reply, orcaNotifySummaryMaxRunes)
+		if text == "" || isOrcaNoReplyText(text) {
+			continue
+		}
+		eventID := "late:" + late.BotID + ":" + found.answer.msgID
+		meta, _ := json.Marshal(map[string]string{"source": "orca_bot_late_answer", "chatId": found.answer.session})
+		ledger.Pending[eventID] = &orcaNotifyPendingItem{NextAttemptMs: nowMs, Request: runnerNotifyRequest{
+			BindingID: w.binding.BindingID, EventID: eventID, Kind: runnerNotifyKindBotReport,
+			BotID: late.BotID, BotName: late.BotName, ChatID: found.answer.session,
+			Title: late.Title, Summary: text, OccurredAtMs: nowMs, MetaJSON: string(meta),
+		}}
+	}
+	return changed
+}
+
 func (w *runnerWorker) persistOrcaNotifyLedger(ledgerPath string, ledger *orcaNotifyLedgerState) bool {
 	if err := saveOrcaNotifyLedger(ledgerPath, ledger); err != nil {
 		w.logError("notify", "", "LEDGER_SAVE_FAILED", err)
@@ -1876,11 +1930,18 @@ func (w *runnerWorker) persistOrcaNotifyLedger(ledgerPath string, ledger *orcaNo
 	return true
 }
 
+func (w *runnerWorker) notifiesOwner() bool {
+	return w.proactiveNotifyEnabled.Load() && w.botsEnabled.Load() && w.supportsOrcaProactiveNotify()
+}
+
 func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaForwarder, ledger *orcaNotifyLedgerState, ledgerPath string) {
-	if !w.proactiveNotifyEnabled.Load() || !w.botsEnabled.Load() || !w.supportsOrcaProactiveNotify() {
+	if !w.notifiesOwner() {
 		return
 	}
 	nowMs := runnerNow().UnixMilli()
+	if w.queueLateAnswers(ctx, f, ledger, nowMs) {
+		w.persistOrcaNotifyLedger(ledgerPath, ledger)
+	}
 	seenBefore := len(ledger.SeenEvents)
 	pausedBefore := len(ledger.PausedBots)
 	events, unpausingBots, complete := w.collectProactiveEvents(ctx, f, ledger, nowMs)
