@@ -164,7 +164,7 @@ func runnerDaemonGuide(state string, binding runnerBinding) string {
 	} else {
 		fmt.Fprintf(&b, "「%s」还没连上，后台会一直重试。原因看 dws dev runner status。\n", binding.Name)
 	}
-	if binding.Options.OrcaBot != "" {
+	if state == "connected" && binding.Options.OrcaBot != "" {
 		b.WriteString("在小钉单聊里试一句：让我所有 Bots 报道一下\n")
 	}
 	b.WriteString("让本机 Agent 会用小钉（交回结果、请你拍板、主动通知）：dws skill setup\n" +
