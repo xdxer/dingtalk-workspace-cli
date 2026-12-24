@@ -81,6 +81,7 @@ type connectHealth struct {
 	hb  connectHeartbeat
 
 	flushedUnix int64
+	flushed     connectHeartbeat // two events within one second are both kept
 }
 
 // newConnectHealth builds a health writer filed under connect/<dirKey>/. Returns
@@ -177,7 +178,7 @@ func (h *connectHealth) flush() error {
 		return nil
 	}
 	h.mu.Lock()
-	if h.hb.UpdatedUnix == h.flushedUnix {
+	if h.hb.UpdatedUnix == h.flushedUnix && h.hb == h.flushed {
 		h.mu.Unlock()
 		return nil
 	}
@@ -194,7 +195,7 @@ func (h *connectHealth) flush() error {
 		return err
 	}
 	h.mu.Lock()
-	h.flushedUnix = snapshot.UpdatedUnix
+	h.flushedUnix, h.flushed = snapshot.UpdatedUnix, snapshot
 	h.mu.Unlock()
 	return nil
 }

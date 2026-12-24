@@ -539,6 +539,7 @@ type runnerBinding struct {
 	MaxConcurrency int
 	Profile        string
 	Options        connectAgentOptions
+	Health         *connectHealth // set only for a background worker
 }
 
 const runnerLegacyOrgError = "runner belongs to another organization"

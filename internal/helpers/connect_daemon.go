@@ -57,6 +57,12 @@ const (
 	daemonSuperviseFlag = "daemon-supervise"
 	daemonWorkerFlag    = "daemon-worker"
 	daemonFlag          = "daemon"
+
+	daemonNameEnv = "DWS_CONNECT_DAEMON_NAME"
+	// daemonPersistentEnv keeps the supervisor retrying without a failure limit,
+	// so a laptop that was offline for hours reconnects by itself. A worker that
+	// exits cleanly has ended on purpose and is not restarted.
+	daemonPersistentEnv = "DWS_CONNECT_DAEMON_PERSISTENT"
 )
 
 // daemonState is the JSON persisted to the daemon pid file. It records the
@@ -78,6 +84,8 @@ type daemonState struct {
 	// AlwaysOn controls whether the supervisor auto-restarts the worker on
 	// crash. Without it the supervisor exits after the first worker exit.
 	AlwaysOn bool `json:"alwaysOn,omitempty"`
+	// Name is the display name of a LocalRunner node.
+	Name string `json:"name,omitempty"`
 }
 
 // connectDaemonDirOverride lets tests redirect the per-client daemon directory
@@ -297,23 +305,10 @@ func startDaemon(cmd *cobra.Command, dirKey, clientID, unifiedAppID, channel, no
 	if err != nil {
 		return apperrors.NewInternal("stage daemon executable: " + err.Error())
 	}
-	superviseArgs := buildSuperviseArgs(os.Args[1:])
-
-	logPath := daemonLogPath(dir)
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, config.FilePerm)
-	if err != nil {
-		return apperrors.NewInternal("open daemon log: " + err.Error())
-	}
-	defer logFile.Close()
-
-	child := daemonCommand(exe, superviseArgs...)
-	child.Stdout = logFile
-	child.Stderr = logFile
-	child.Stdin = nil
 	// Pass the resolved dir key + clientId through the environment so the
 	// supervisor files its pid under the same key the parent computed (rather
 	// than re-deriving and risking a mismatch).
-	child.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"DWS_CONNECT_DAEMON_DIRKEY="+dirKey,
 		"DWS_CONNECT_DAEMON_CLIENTID="+clientID,
 		"DWS_CONNECT_DAEMON_UNIFIEDAPPID="+unifiedAppID,
@@ -322,23 +317,45 @@ func startDaemon(cmd *cobra.Command, dirKey, clientID, unifiedAppID, channel, no
 		"DWS_CONNECT_DAEMON_PROFILE="+profile,
 	)
 	if alwaysOn {
-		child.Env = append(child.Env, "DWS_CONNECT_DAEMON_ALWAYSON=true")
+		env = append(env, "DWS_CONNECT_DAEMON_ALWAYSON=true")
 	}
+	logPath := daemonLogPath(dir)
+	pid, err := launchSupervisor(exe, buildSuperviseArgs(os.Args[1:]), env, logPath)
+	if err != nil {
+		return err
+	}
+	// The foreground/daemon root remains one streaming legacy command in this
+	// release. It cannot adopt a terminal result until the modes are split.
+	writeConnectDaemonStarted(cmd.OutOrStdout(), pid, logPath, clientID, dirKey)
+	return nil
+}
+
+// launchSupervisor starts exe detached from the terminal, with its output
+// appended to logPath, and returns its pid.
+func launchSupervisor(exe string, args, env []string, logPath string) (int, error) {
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, config.FilePerm)
+	if err != nil {
+		return 0, apperrors.NewInternal("open daemon log: " + err.Error())
+	}
+	defer logFile.Close()
+
+	child := daemonCommand(exe, args...)
+	child.Stdout = logFile
+	child.Stderr = logFile
+	child.Stdin = nil
+	child.Env = env
 	if connectDaemonDirOverride != "" {
 		child.Env = append(child.Env, "DWS_CONNECT_DAEMON_DIR="+connectDaemonDirOverride)
 	}
 	applyDetach(child)
 
 	if err := child.Start(); err != nil {
-		return apperrors.NewInternal("start daemon: " + err.Error())
+		return 0, apperrors.NewInternal("start daemon: " + err.Error())
 	}
 	// Release the child so the parent can exit without leaving a zombie.
 	pid := child.Process.Pid
 	_ = child.Process.Release()
-	// The foreground/daemon root remains one streaming legacy command in this
-	// release. It cannot adopt a terminal result until the modes are split.
-	writeConnectDaemonStarted(cmd.OutOrStdout(), pid, logPath, clientID, dirKey)
-	return nil
+	return pid, nil
 }
 
 // connectDaemonStartedResult 是 `dev connect --daemon` 父进程的结果 DTO
@@ -402,6 +419,7 @@ func runSupervisor(cmd *cobra.Command) error {
 	notifyStaffID := strings.TrimSpace(os.Getenv("DWS_CONNECT_DAEMON_NOTIFY_STAFF_ID"))
 	profile := strings.TrimSpace(os.Getenv("DWS_CONNECT_DAEMON_PROFILE"))
 	alwaysOn := strings.TrimSpace(os.Getenv("DWS_CONNECT_DAEMON_ALWAYSON")) == "true"
+	persistent := strings.TrimSpace(os.Getenv(daemonPersistentEnv)) == "true"
 	dir, err := connectDaemonDir(dirKey)
 	if err != nil {
 		return apperrors.NewInternal("create daemon dir: " + err.Error())
@@ -417,6 +435,7 @@ func runSupervisor(cmd *cobra.Command) error {
 		NotifyStaffID: notifyStaffID,
 		Profile:       profile,
 		AlwaysOn:      alwaysOn,
+		Name:          strings.TrimSpace(os.Getenv(daemonNameEnv)),
 	}
 	if err := writeDaemonState(dir, st); err != nil {
 		return apperrors.NewInternal("write daemon pid file: " + err.Error())
@@ -472,7 +491,7 @@ func runSupervisor(cmd *cobra.Command) error {
 		if err := worker.Start(); err != nil {
 			fmt.Fprintf(out, "[daemon] failed to start worker: %v\n", err)
 			failures++
-			if failures >= daemonMaxFastFailures {
+			if failures >= daemonMaxFastFailures && !persistent {
 				daemonNotifyStateChange(notifyStaffID, channel, clientID, "gave_up", fmt.Sprintf("worker 启动失败 %d 次", failures))
 				return apperrors.NewInternal("daemon worker failed to start too many times; giving up")
 			}
@@ -491,6 +510,11 @@ func runSupervisor(cmd *cobra.Command) error {
 			return nil
 		}
 
+		if persistent && waitErr == nil {
+			fmt.Fprintln(out, "[daemon] worker ended on purpose; exiting supervisor")
+			return nil
+		}
+
 		if !alwaysOn {
 			fmt.Fprintln(out, "[daemon] worker exited; not restarting (--alwayson not set)")
 			daemonNotifyStateChange(notifyStaffID, channel, clientID, "stopped", "worker 退出，未启用 --alwayson")
@@ -503,7 +527,7 @@ func runSupervisor(cmd *cobra.Command) error {
 			failures++
 		}
 		fmt.Fprintf(out, "[daemon] worker exited after %s (err=%v); consecutive failures: %d\n", ran.Round(time.Second), waitErr, failures)
-		if failures >= daemonMaxFastFailures {
+		if failures >= daemonMaxFastFailures && !persistent {
 			daemonNotifyStateChange(notifyStaffID, channel, clientID, "gave_up", fmt.Sprintf("连续崩溃 %d 次", failures))
 			return apperrors.NewInternal(fmt.Sprintf("daemon worker crashed %d times in a row; giving up (check %s)", failures, daemonLogPath(dir)))
 		}

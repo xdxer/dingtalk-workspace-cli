@@ -461,6 +461,8 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 		return err
 	}
 	registered = true
+	binding.Health.onConnected()
+	_ = binding.Health.flush()
 	w.setServerBotsEnabled(regResp.OrcaBotsEnabled)
 	proactiveEnabled, _ := effectiveProactiveNotifyEnabled(regResp.ProactiveNotifyEnabled, regResp.ConfigJSON)
 	w.setServerProactiveNotifyEnabled(proactiveEnabled)
@@ -822,6 +824,7 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 	}
 	if err != nil {
 		w.logError("heartbeat", "", "RPC_FAILED", err)
+		w.binding.Health.onError(errors.New("heartbeat failed"))
 		if isRunnerTerminalRPCError(err) {
 			return err
 		}
@@ -831,6 +834,7 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 		w.logError("heartbeat", "", runnerErrRunnerRevoked, nil)
 		return &runnerRPCError{Tool: runnerToolHeartbeat, Code: runnerErrRunnerRevoked, Message: "runner revoked"}
 	}
+	w.binding.Health.onConnected()
 	w.setServerBotsEnabled(resp.OrcaBotsEnabled)
 	if proactiveEnabled, known := effectiveProactiveNotifyEnabled(resp.ProactiveNotifyEnabled, resp.ConfigJSON); known {
 		w.setServerProactiveNotifyEnabled(proactiveEnabled)

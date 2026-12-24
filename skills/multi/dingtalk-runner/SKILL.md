@@ -1,0 +1,79 @@
+---
+name: dingtalk-runner
+description: 本机 Agent（含 Orca Bot）和主人的千问小钉互通。Use when 收到小钉派来的任务要交回结果、要主人在钉钉里拍板、主人说「发到小钉/钉钉」「做完告诉我」、有进展或告警要主动通知主人，或要把这台电脑接入小钉、查看、停止、排查连接。命令前缀：dws dev runner、dws event send-local。
+metadata:
+  category: product
+  requires:
+    bins:
+      - dws
+---
+
+# 本机 Agent 与千问小钉互通
+
+> 执行 `dws` 前先读 [`dingtalk-shared`](../dingtalk-shared/SKILL.md)。
+
+主人在钉钉里，看不到你本机的窗口。按下表选一种方式，同一件事只用一种。
+
+| 情况 | 做法 |
+|---|---|
+| 小钉派来的任务，这一轮能做完 | 直接在最后一条回复里写结果，会自动发回小钉 |
+| 任务要跑很久，这一轮做不完 | 先回复「在做什么、做完会通知」，建一个事项，做完关闭事项 |
+| 要主人选择或确认 | 把事项设为 needs-you 并给出选项，主人在小钉里点选 |
+| 没人派活，但有进展、提醒、告警要说 | `dws event send-local` |
+
+## 标识自己
+
+主人可能有好几个 Bot。事项由系统标上 Bot 名，不用自己写。用 `send-local` 时，`--message` 以 `Orca · <你的 Bot 名>：` 开头；不是 Orca 的 Agent 写 `<节点名>：`，节点名看 `dws dev runner status`。
+
+## 交回结果
+
+最后一条回复就是主人收到的内容：先写结论，再写要点。不要先发「收到」「在做」，也不要再用 `send-local` 重复发一遍。
+
+这一轮做不完时，用事项跟住（命令在 Bot 自己的会话里执行）：
+
+```sh
+orca bot item add --title '整理竞品报告' --done-means '报告链接已给到主人' --status in-progress
+orca bot item done <编号> --comment '报告写好了：结论是……'
+```
+
+关闭事项后，`--comment` 的内容会发到小钉。
+
+## 请主人拍板
+
+```sh
+orca bot item set <编号> --status needs-you --comment '评审人周一才回来' \
+  --ask '不等评审，直接合并吗？' --option '现在合并' --option '等到周一' --recommended 2
+```
+
+主人通常在半分钟内收到选项卡。点选后，答案会作为评论回到这个事项，你在原会话继续。一次只问一件事，选项写短。多选和一次多个问题会显示成文字，主人引用回复即可。
+
+## 主动通知
+
+```sh
+dws event send-local --type task_progress --type-description '本机 Bot 的进展' \
+  --message 'Orca · 架构师：评审做完 3/5，剩下两份今天给' --yes --format json
+```
+
+- 返回 `ACCEPTED` 或 `DUPLICATE` 表示已接收。小钉整理成一条消息，约一分钟送达。
+- 重试时用 `--event-id` 带上原来的 ID，避免重复。
+- 只在主人要求，或确实有他该知道的事时发。不发密钥、口令和内部地址。
+
+## 接入和排查
+
+在要接入的电脑上，进入希望 Agent 工作的目录执行。Orca 用户用第一条，其他 Agent 先用 `dws dev runner detect` 查渠道名。
+
+```sh
+dws dev runner connect --channel orca --orca-bot '<主 Bot 名>' --max-concurrency 8 --daemon
+dws dev runner connect --channel codex --daemon
+```
+
+`--daemon` 让连接留在后台，断网、休眠后自动重连，macOS 登录后自动恢复。升级 dws 或换参数后，再执行一次同一条命令。
+
+| 现象 | 处理 |
+|---|---|
+| 小钉说找不到本机节点 | `dws dev runner status`。没有记录就重新连接；`reconnecting` 看 `lastError` |
+| `lastError` 说登录失效 | 主人执行 `dws auth login`，之后会自动连上 |
+| 能派活，但收不到选项卡 | 日志（`logPath`）里是 `orca_notify=off`，说明账号还没开通主动通知，告诉主人 |
+| 不想再被调度 | `dws dev runner stop`。释放云端名额用 `dws dev runner unbind` |
+
+停止和解绑先问主人。

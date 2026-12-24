@@ -13,6 +13,27 @@ dws dev runner connect --type dq --channel codex --name WorkMac-Codex --agent-wo
 
 同一台设备的多个 Runner 共用本机设备级的任务通知通道与订阅（格式 `<edition>-lr-<12位hex>`，开源版如 `open-lr-...`），多台设备各自独立接收唤醒事件。停止前台进程会保留本机共享订阅，供同机其他 Runner 和以后重连使用。如果该设备的所有 Runner 都已停用，可在 `~/.dws/events/<edition>/personal_stream/*/bus.meta`（配置目录以 `DWS_CONFIG_DIR` 为准）中读取对应 `source_id`，再执行 `dws event status --stream-source-id <source_id> --format json` 查到订阅 ID，并用 `dws event stop --as user --stream-source-id <source_id> <subscribe_id>` 取消（断连后的闲置连接也会由服务端自动回收）。从旧版升级后，原默认来源（开源版为 `open`）的旧订阅仍通过默认 `dws event status --format json` 查询；清理前请先核对是否仍有普通 `dws event consume` 或旧版 Runner 在用，按具体 `<subscribe_id>` 取消，避免误停其他监听。
 
+## 在后台常驻
+
+加 `--daemon` 后连接留在后台，可以关掉终端：
+
+```sh
+dws dev runner connect --channel orca --orca-bot '<主 Bot 名>' --max-concurrency 8 --daemon
+dws dev runner status
+dws dev runner stop
+```
+
+- 断网、休眠、Orca 没开时一直重试，间隔最长 60 秒，不会放弃。进程异常退出也会重新拉起。
+- macOS 重新登录后自动恢复，由 `~/Library/LaunchAgents/com.dingtalk.dws.runner.<bindingId>.plist` 启动。文件里只有 `PATH` 和 Runner 自己的参数，没有登录凭证。Windows 不支持 `--daemon`，Linux 重启后需要再执行一次。
+- 重复执行会用新参数替换原来的后台连接。升级 dws 后也这样做。同一个节点如果还有前台窗口在跑，请先按 `Ctrl+C` 停掉。
+- `status` 里 `connected` 是已连接，`reconnecting` 是正在重连，原因在 `lastError`。
+- 在小钉里解绑节点后，后台连接会停止，也不再自动恢复。
+- 通过 Orca 接入时，后台连接只推送要你拍板的事项、完成的事项和定时任务结果，不推送每一轮对话。要恢复逐轮推送，连接前设置 `DWS_ORCA_CHAT_TURN_NOTIFY=1`。
+
+本机 Agent 怎样交回结果、请主人拍板、主动通知，写在 [`dingtalk-runner`](../skills/multi/dingtalk-runner/SKILL.md) Skill 里，用 `dws skill setup` 安装。
+
+## 其他 Agent
+
 要使用其他 DWS 已支持的本地 Agent（如 Claude Code、OpenCode、Qoder 等），将 `--channel codex` 替换为对应渠道名，完整列表见 `dws dev runner detect`。Qoder 和 QoderWork 支持普通派单与本机会话记忆。首版不回传这两个渠道的会话 ID，显式指定 ID 严格续聊时返回 `RESUME_FAILED`。
 
 [Paseo](paseo-agent.md) 需显式指定 `--channel paseo`，支持流式进度、取消和 `externalSessionId`。严格续聊会核对绑定、provider、工作目录，并确认会话已停止且没有待审批权限。权限由本机 Paseo 管理。
