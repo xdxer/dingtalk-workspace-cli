@@ -70,3 +70,18 @@ func TestRunWithExactIdentityDoesNotWaitForLoginLock(t *testing.T) {
 		t.Fatal("an unknown account was accepted")
 	}
 }
+
+// An account whose user is still unknown has only its organization for a name,
+// and that name may stand for another account.
+func TestIsRegisteredIdentityNeedsAUser(t *testing.T) {
+	dir := t.TempDir()
+	profiles := `{"version":2,"profiles":[{"name":"a","corpId":"corp-a"},{"name":"b","corpId":"corp-b","userId":"u1"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "profiles.json"), []byte(profiles), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for selector, want := range map[string]bool{"corp-a": false, "corp-b": false, "corp-b:u1": true} {
+		if got := isRegisteredIdentity(dir, selector); got != want {
+			t.Errorf("isRegisteredIdentity(%q) = %v", selector, got)
+		}
+	}
+}

@@ -36,6 +36,7 @@ const (
 	orcaMailObjective = "DingTalk mail for local Orca Bots"
 	orcaMailPageSize  = 50
 	orcaMailReadTries = 3
+	orcaMailSentMax   = 100
 
 	orcaMailNote = "\n\n（这是主人在钉钉单聊里发来的。用 `orca orchestration reply` 回这封信，主人在钉钉里就能看到，不用再另外发钉钉。要问主人什么也写在回信里，Orca 里弹出的提问主人在手机上看不到。回信是写给主人的，请用“你”称呼。）"
 )
@@ -46,25 +47,31 @@ var (
 	orcaMailQuietInterval  = 30 * time.Second // each read starts an Orca process
 	orcaMailExpectWindow   = 10 * time.Minute
 	orcaMailMaxAge         = 24 * time.Hour // the server recognizes a repeat this long
-	orcaMailCoverWindow    = 2 * time.Minute
+	orcaMailCoverWindow    = 30 * time.Second
 	orcaMailRunPattern     = regexp.MustCompile(`^run_[A-Za-z0-9_-]+$`)
+	orcaMailAboutPattern   = regexp.MustCompile(`your question (msg_[A-Za-z0-9]+)`)
 )
 
 // orcaMailState is what a restart must not forget. The answers themselves stay
 // in the Orca Run.
 type orcaMailState struct {
-	RunID    string `json:"runId"`
-	Terminal string `json:"terminal"`
-	Sequence int64  `json:"sequence"` // the last mail that was dealt with
+	RunID    string         `json:"runId"`
+	Terminal string         `json:"terminal"`
+	Sequence int64          `json:"sequence"`       // the last mail that was dealt with
+	Sent     []orcaSentMail `json:"sent,omitempty"` // the latest ones
+}
+
+type orcaSentMail struct {
+	ID      string `json:"id"`
+	Session string `json:"session"` // the Bot session that took it
 }
 
 type orcaMail struct {
 	mu       sync.Mutex
-	state    *orcaMailState    // nil until read from disk
-	bound    string            // the terminal known to hold the Run
-	sent     map[string]string // message ID → Bot session that took it
-	replied  map[string]int64  // chat → when its Bot last wrote to the owner
-	expected time.Time         // until then an answer is likely, so look often
+	state    *orcaMailState   // nil until read from disk
+	bound    string           // the terminal known to hold the Run
+	replied  map[string]int64 // chat → when its Bot last wrote to the owner
+	expected time.Time        // until then an answer is likely, so look often
 }
 
 func (w *runnerWorker) orcaMailStatePath() string {
@@ -226,12 +233,9 @@ func (w *runnerWorker) deliverBotMail(ctx context.Context, f *orcaForwarder, key
 	if err != nil {
 		w.logError("mail", "", "SESSION_PERSIST_FAILED", err)
 	}
-	w.mail.mu.Lock()
-	defer w.mail.mu.Unlock()
-	if w.mail.sent == nil {
-		w.mail.sent = map[string]string{}
-	}
-	w.mail.sent[receipt.messageID] = sessionID
+	w.updateOrcaMailState(func(s *orcaMailState) {
+		s.Sent = append(s.Sent[max(0, len(s.Sent)-orcaMailSentMax+1):], orcaSentMail{ID: receipt.messageID, Session: sessionID})
+	})
 	return orcaMailDelivered, sessionID, nil
 }
 
@@ -361,12 +365,14 @@ func (w *runnerWorker) orcaMailNotification(ctx context.Context, f *orcaForwarde
 		if chat == "" || row.ThreadID == "" {
 			break
 		}
-		turn, ok := f.readBotChatTurn(ctx, chat)
+		read, ok := f.readBotChatTurn(ctx, chat)
 		if !ok && attempts < orcaMailReadTries {
 			return req, false, errors.New("cannot read the Orca chat")
 		}
-		if strings.Contains(turn.LastUserText, row.ThreadID) {
-			text = turn.LastAssistantText
+		for _, turn := range read.Turns {
+			if strings.Contains(turn.User, row.ThreadID) {
+				text = turn.Assistant
+			}
 		}
 	default:
 		text = orcaMailNotice(text)
@@ -396,12 +402,16 @@ func (w *runnerWorker) orcaMailNotification(ctx context.Context, f *orcaForwarde
 	return req, isReply, nil
 }
 
-// orcaMailNotice says in one line why a Bot will not answer. Orca's own words
+// orcaMailNotice says in one line why a Bot does not answer. Orca's own words
 // are English and written for another agent.
 func orcaMailNotice(body string) string {
 	code, _, final := classifyOrcaBotNotice(body)
 	lower := strings.ToLower(body)
 	switch {
+	case strings.Contains(lower, "chat is waiting for its owner"):
+		return "它在 Orca 里等你确认，你点过之后它才会接着做。"
+	case strings.Contains(lower, "continues on its own when the limit resets"):
+		return "它的用量到上限了，恢复后会自己接着做。"
 	case !final:
 		return ""
 	case code == orcaCodeBotPaused:
@@ -425,9 +435,17 @@ func orcaMailNotice(body string) string {
 func (w *runnerWorker) orcaMailSession(row orcaBotInboxRow) (botID, chatID string) {
 	raw, fromChat := strings.CutPrefix(row.From, orcaSessionAddressPrefix)
 	if chatID = normalizeOrcaBotChatID(raw); !fromChat || chatID == "" {
-		w.mail.mu.Lock()
-		defer w.mail.mu.Unlock()
-		botID, chatID, _ = parseOrcaBotSessionID(w.mail.sent[row.ThreadID])
+		about := row.ThreadID
+		if about == "" && row.Body != nil { // a Bot waiting for its owner
+			if found := orcaMailAboutPattern.FindStringSubmatch(*row.Body); found != nil {
+				about = found[1]
+			}
+		}
+		for _, mail := range w.orcaMailState().Sent {
+			if mail.ID == about {
+				botID, chatID, _ = parseOrcaBotSessionID(mail.Session)
+			}
+		}
 		return botID, chatID
 	}
 	s := runnerSessions(w.fwd, "")

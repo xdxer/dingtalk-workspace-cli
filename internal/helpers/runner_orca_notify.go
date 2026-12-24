@@ -276,7 +276,11 @@ type orcaBotChatReadResult struct {
 	UserMsgCount      int
 	LastUserText      string
 	LastAssistantText string
+	Turns             []orcaBotChatTurn
 }
+
+// orcaBotChatTurn is what was said to a Bot and the last thing it answered.
+type orcaBotChatTurn struct{ User, Assistant string }
 
 type orcaNotifyPendingItem struct {
 	Request       runnerNotifyRequest `json:"request"`
@@ -634,10 +638,19 @@ func (f *orcaForwarder) readBotChatTurn(ctx context.Context, chatID string) (orc
 		if e.Pending {
 			parsed.HasPending = true
 		}
-		if strings.EqualFold(strings.TrimSpace(e.Kind), "message") && strings.EqualFold(strings.TrimSpace(e.Role), "user") {
+		if !strings.EqualFold(strings.TrimSpace(e.Kind), "message") {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(e.Role)) {
+		case "user":
 			lastUserIdx = i
 			parsed.LastUserText = e.Text
 			parsed.UserMsgCount++
+			parsed.Turns = append(parsed.Turns, orcaBotChatTurn{User: e.Text})
+		case "assistant":
+			if n := len(parsed.Turns); n > 0 && strings.TrimSpace(e.Text) != "" {
+				parsed.Turns[n-1].Assistant = e.Text
+			}
 		}
 	}
 	if n := len(out.Entries); n > 0 && strings.EqualFold(strings.TrimSpace(out.Entries[n-1].Kind), "error") {

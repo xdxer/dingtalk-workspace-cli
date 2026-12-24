@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -101,6 +102,18 @@ func (x *orcaMailFixture) script(steps ...orcaStep) *orcaForwarder {
 func (x *orcaMailFixture) open() {
 	x.w.updateOrcaMailState(func(s *orcaMailState) { s.RunID, s.Terminal = "run_1", "term_1" })
 	x.w.bindOrcaMail("term_1")
+}
+
+func (x *orcaMailFixture) wantState(want orcaMailState) {
+	x.t.Helper()
+	if state := x.w.orcaMailState(); !reflect.DeepEqual(state, want) {
+		x.t.Fatalf("state = %+v, want %+v", state, want)
+	}
+}
+
+// sent stands for a mail that a Bot session took earlier.
+func (x *orcaMailFixture) sent(id, session string) {
+	x.w.updateOrcaMailState(func(s *orcaMailState) { s.Sent = []orcaSentMail{{ID: id, Session: session}} })
 }
 
 func (x *orcaMailFixture) deliver(ctx context.Context, resumeID string, steps ...orcaStep) runnerCompleteRequest {
@@ -188,9 +201,7 @@ func TestCrossPlatformCoverageOrcaMailDelivery(t *testing.T) {
 		if body, _ := io.ReadAll(stdin); string(body) != "整理一下周报"+orcaMailNote {
 			t.Fatalf("body = %q", body)
 		}
-		if state := x.w.orcaMailState(); state != (orcaMailState{RunID: "run_1", Terminal: "term_1"}) {
-			t.Fatalf("state = %+v", state)
-		}
+		x.wantState(orcaMailState{RunID: "run_1", Terminal: "term_1", Sent: []orcaSentMail{{ID: "req-1", Session: session}}})
 		if _, waits := f.lateAnswers.Load("req-1"); waits {
 			t.Fatal("mail must not be followed as a late answer too")
 		}
@@ -400,9 +411,7 @@ func TestCrossPlatformCoverageOrcaMailboxLifecycle(t *testing.T) {
 	open("term_2", "run_1", orcaFailure("terminal show", "terminal_handle_stale"),
 		orcaOK("terminal list", `{"terminals":[{"handle":"term_2","title":"dws-orca-mail-x","connected":true}]}`),
 		orcaOK("terminal show", orcaTestTerminal("term_2")), orcaOK("orchestration run-use --id run_1 --from term_2", "{}"))
-	if state := x.w.orcaMailState(); state != (orcaMailState{RunID: "run_1", Terminal: "term_2", Sequence: 7}) {
-		t.Fatalf("state = %+v", state)
-	}
+	x.wantState(orcaMailState{RunID: "run_1", Terminal: "term_2", Sequence: 7})
 
 	// Orca can be unable to answer; only a missing Run is replaced.
 	x.restart()
@@ -411,9 +420,7 @@ func TestCrossPlatformCoverageOrcaMailboxLifecycle(t *testing.T) {
 	requireOrcaError(t, err, orcaCodeBotRefused, false)
 	open("term_2", "run_2", show2, orcaFailure("orchestration run-use", "run_not_found"), orcaOK("orchestration run-create", `{"run":{"id":"run_2"}}`))
 	x.restart()
-	if state := x.w.orcaMailState(); state != (orcaMailState{RunID: "run_2", Terminal: "term_2"}) {
-		t.Fatalf("state = %+v", state)
-	}
+	x.wantState(orcaMailState{RunID: "run_2", Terminal: "term_2"})
 
 	// A new terminal whose shell still starts is remembered, not created again.
 	x = newOrcaMailFixture(t)
@@ -442,9 +449,7 @@ func TestCrossPlatformCoverageOrcaMailboxLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	x.restart()
-	if state := x.w.orcaMailState(); state != (orcaMailState{}) {
-		t.Fatalf("broken state = %+v", state)
-	}
+	x.wantState(orcaMailState{})
 }
 
 func TestCrossPlatformCoverageOrcaMailForwarding(t *testing.T) {
@@ -583,7 +588,7 @@ func TestCrossPlatformCoverageOrcaMailNotices(t *testing.T) {
 		"withdrawn":    {chat, "周报助手's owner removed your question before 周报助手 read it.", "这条在 Orca 里被撤掉了，没做完。", []orcaStep{roster}},
 		"failed":       {chat, "周报助手's turn failed: secret detail. It ended without answering your question.", "它这一轮出错停下了，这条还没做完。", []orcaStep{roster}},
 		"unpaired":     {chat, "周报助手's owner unpaired its computer from this one.", "它没能做完这条。", []orcaStep{roster}},
-		"usage limit":  {chat, "周报助手's turn failed: limit. Your question hasn't been handled yet; 周报助手 continues on its own when the limit resets.", "", nil},
+		"usage limit":  {chat, "周报助手's turn failed: limit. Your question hasn't been handled yet; 周报助手 continues on its own when the limit resets.", "它的用量到上限了，恢复后会自己接着做。", []orcaStep{roster}},
 		"other mail":   {chat, "progress note", "", nil},
 
 		"answered in chat":  {chat, ended, "周报好了", []orcaStep{turn(asked, "周报好了<!-- DONE -->"), roster}},
@@ -591,7 +596,10 @@ func TestCrossPlatformCoverageOrcaMailNotices(t *testing.T) {
 		"silent":            {chat, ended, "", []orcaStep{turn(asked, "NO_REPLY")}},
 		"blank":             {chat, ended, "", []orcaStep{turn(asked, " ")}},
 		"chat has moved on": {chat, ended, "", []orcaStep{turn("别的事", "另一件事的结果")}},
-		"unknown sender":    {"run:run_other", ended, "", nil},
+		"next one started": {chat, ended, "周报好了", []orcaStep{orcaOK("agent read orca_session_id:home", fmt.Sprintf(`{"state":"working","entries":[
+			{"kind":"message","role":"user","text":%q},{"kind":"message","role":"assistant","text":"我看看"},{"kind":"message","role":"assistant","text":"周报好了"},
+			{"kind":"message","role":"user","text":"别的事"},{"kind":"message","role":"assistant","text":"另一件事"}]}`, asked)), roster}},
+		"unknown sender": {"run:run_other", ended, "", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newOrcaMailFixture(t)
@@ -600,7 +608,8 @@ func TestCrossPlatformCoverageOrcaMailNotices(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name != "unknown sender" {
-				x.w.mail.sent = map[string]string{"req-1": "orca-bot:b1:home"}
+				x.sent("req-1", "orca-bot:b1:home")
+				x.restart()
 			}
 			got := x.collect(append([]orcaStep{orcaOK(orcaTestInboxA, orcaTestInbox(orcaTestNotice(1, tc.from, tc.body)))}, tc.steps...)...)
 			if tc.want == "" {
@@ -634,6 +643,37 @@ func TestCrossPlatformCoverageOrcaMailNotices(t *testing.T) {
 	}
 }
 
+// This notice names the mail in its text only.
+func TestCrossPlatformCoverageOrcaMailBotWaitsForOwner(t *testing.T) {
+	x := newOrcaMailFixture(t)
+	x.open()
+	x.sent("msg_3fb39dc78370", "orca-bot:b1:c7")
+	if _, err := x.w.registerProactiveBotChatSession("b1", "c7"); err != nil {
+		t.Fatal(err)
+	}
+	waiting := `周报助手's chat is waiting for its owner to approve or answer something, so 周报助手 hasn't finished your question msg_3fb39dc78370 ("整理周报") yet. 周报助手 continues once they respond there.`
+	inbox := orcaTestInbox(orcaTestMail(1, "run:run_bot", "", "null", waiting))
+	wantOrcaMail(t, x.collect(orcaOK(orcaTestInboxA, inbox), orcaOK("bot list", orcaTestRoster)), "整理周报：它在 Orca 里等你确认，你点过之后它才会接着做。")
+	if req := x.client.notifies[0]; req.BotID != "b1" || req.ChatID != "c7" {
+		t.Fatalf("request = %+v", req)
+	}
+}
+
+func TestCrossPlatformCoverageOrcaMailRemembersTheLatest(t *testing.T) {
+	x := newOrcaMailFixture(t)
+	x.open()
+	show := orcaOK(orcaTestShow, orcaTestTerminal("term_1"))
+	for i := range orcaMailSentMax + 2 {
+		x.w.updateOrcaMailState(func(s *orcaMailState) { s.Sent = append(s.Sent, orcaSentMail{ID: strconv.Itoa(i)}) })
+	}
+	x.deliver(t.Context(), "", show, orcaOK(orcaTestSend, orcaTestReceipt("req-1", "orca_session_id:home", "run_1")))
+	x.restart()
+	sent := x.w.orcaMailState().Sent
+	if len(sent) != orcaMailSentMax || sent[0].ID != "3" || sent[len(sent)-1] != (orcaSentMail{ID: "req-1", Session: "orca-bot:b1:home"}) {
+		t.Fatalf("%d remembered, first %+v, last %+v", len(sent), sent[0], sent[len(sent)-1])
+	}
+}
+
 func TestCrossPlatformCoverageOrcaMailSenderUnknown(t *testing.T) {
 	x := newOrcaMailFixture(t)
 	x.open()
@@ -649,7 +689,7 @@ func TestCrossPlatformCoverageOrcaMailSenderUnknown(t *testing.T) {
 		t.Fatalf("request = %+v", req)
 	}
 	// The chat must be on disk before the owner can quote it.
-	x.w.mail.sent = map[string]string{"req-1": "orca-bot:b1:c5"}
+	x.sent("req-1", "orca-bot:b1:c5")
 	inbox := orcaOK(orcaTestInboxA, orcaTestInbox(orcaTestNotice(3, "run:run_bot", "周报助手 was paused before it read your question.")))
 	x.w.issued["orca-bot:b1:c5"] = ""
 	restore := connectSessionRename
@@ -686,8 +726,9 @@ func TestCrossPlatformCoverageOrcaMailReplacesDoneNotice(t *testing.T) {
 		ledger.Pending[id] = &orcaNotifyPendingItem{Request: req, Held: true}
 	}
 	minute := time.Minute.Milliseconds()
-	add("just before", "home", repliedAt-minute)
-	add("just after", "home", repliedAt+minute)
+	add("just before", "home", repliedAt-minute/3)
+	add("just after", "home", repliedAt+minute/3)
+	add("done after saying on it", "home", repliedAt+minute)
 	add("long before", "home", repliedAt-10*minute)
 	add("other chat", "c2", repliedAt)
 	add("no chat", "", repliedAt)
@@ -697,7 +738,7 @@ func TestCrossPlatformCoverageOrcaMailReplacesDoneNotice(t *testing.T) {
 	if !x.w.dropMailedNotices(ledger, 1) || x.w.dropMailedNotices(ledger, 1) {
 		t.Fatal("covered notices are dropped once")
 	}
-	for id, dropped := range map[string]bool{"just before": true, "just after": true, "turn": true, "long before": false, "other chat": false, "no chat": false, "question": false} {
+	for id, dropped := range map[string]bool{"just before": true, "just after": true, "turn": true, "done after saying on it": false, "long before": false, "other chat": false, "no chat": false, "question": false} {
 		if _, pending := ledger.Pending[id]; pending == dropped || (ledger.SeenEvents[id] > 0) != dropped {
 			t.Errorf("%s: pending=%v seen=%v", id, pending, ledger.SeenEvents[id])
 		}
@@ -735,6 +776,49 @@ func TestCrossPlatformCoverageOrcaMailCapability(t *testing.T) {
 	}
 	if slices.Contains(caps, runnerCapOrcaMail) {
 		t.Fatal("the shared list was changed")
+	}
+}
+
+// repeatedClaimClient hands out one claim as often as it is asked for, as the
+// server does for a wake-up that arrives twice.
+type repeatedClaimClient struct {
+	*stubRunnerBridgeClient
+	starts chan struct{}
+	finish chan struct{}
+}
+
+func (c repeatedClaimClient) Claim(context.Context, runnerClaimRequest) (runnerClaimData, error) {
+	return runnerClaimData{HasTask: true, Task: &runnerClaimedTask{TaskID: "t1", AssignmentID: "a1"}}, nil
+}
+
+func (c repeatedClaimClient) Start(context.Context, runnerStartRequest) (runnerStartData, error) {
+	c.starts <- struct{}{}
+	<-c.finish
+	return runnerStartData{CancelRequested: true, State: "failed"}, nil
+}
+
+func TestCrossPlatformCoverageWokenTwiceRunsOnce(t *testing.T) {
+	x := newOrcaMailFixture(t)
+	client := repeatedClaimClient{stubRunnerBridgeClient: x.client, starts: make(chan struct{}, 4), finish: make(chan struct{})}
+	x.w.client, x.w.sem, x.w.wakeups = client, make(chan struct{}, 2), make(chan runnerWakeup, 4)
+	wake := func() {
+		t.Helper()
+		if err := x.w.handleWakeup(t.Context(), runnerWakeup{AssignmentID: "a1", ExpectedTaskID: "t1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wake()
+	<-client.starts
+	wake()
+	if len(x.w.sem) != 1 {
+		t.Fatalf("%d tasks are running", len(x.w.sem))
+	}
+	close(client.finish)
+	x.w.wg.Wait()
+	wake() // the server hands out a finished task no more, so this one is new
+	x.w.wg.Wait()
+	if len(client.starts) != 1 {
+		t.Fatalf("%d more starts", len(client.starts))
 	}
 }
 

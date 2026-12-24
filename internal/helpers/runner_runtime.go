@@ -255,6 +255,7 @@ type runnerWorker struct {
 	notifyAutoCache            orcaNotifyAutomationCache
 	sem                        chan struct{}
 	wakeups                    chan runnerWakeup
+	running                    sync.Map // assignment ID, while its task runs
 	botsRefresh                chan struct{}
 	fatal                      chan error
 	replaying                  atomic.Bool
@@ -909,10 +910,16 @@ func (w *runnerWorker) handleWakeup(ctx context.Context, wake runnerWakeup) erro
 			return nil
 		}
 		task := *resp.Task
+		// A wake-up can arrive twice, and the server then hands out the same claim.
+		if _, running := w.running.LoadOrStore(task.AssignmentID, struct{}{}); running {
+			<-w.sem
+			return nil
+		}
 		w.wg.Add(1)
 		go func() {
 			defer w.wg.Done()
 			defer func() {
+				w.running.Delete(task.AssignmentID)
 				<-w.sem
 				w.enqueueWakeup(runnerWakeup{DrainAll: true})
 			}()

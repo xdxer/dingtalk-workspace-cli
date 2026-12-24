@@ -499,7 +499,7 @@ func (r *runtimeRunner) runtimeEndpoint(ctx context.Context, profile, productID,
 // other processes on each call.
 func isRegisteredIdentity(configDir, selector string) bool {
 	profile, err := profilemetadata.ResolveReadOnly(configDir, selector)
-	return err == nil && profile != nil && profilemetadata.IdentitySelector(profile.CorpID, profile.UserID) == selector
+	return err == nil && profile != nil && profile.UserID != "" && profilemetadata.IdentitySelector(profile.CorpID, profile.UserID) == selector
 }
 
 // profileRuntimeSelector resolves the runtime profile selector for an
