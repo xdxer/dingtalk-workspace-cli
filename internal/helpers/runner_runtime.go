@@ -219,6 +219,7 @@ var (
 	runnerEventPollInterval     = runnerDefaultEventPoll
 	runnerProgressMinInterval   = 500 * time.Millisecond
 	runnerReadyWaitTimeout      = runnerReadyTimeout
+	runnerLockRetryDelay        = 2 * time.Second
 	runnerDefaultHeartbeatEvery = runnerDefaultHeartbeat
 	runnerStartMaxAttempts      = 3
 	runnerStartRetryBackoff     = 300 * time.Millisecond
@@ -368,7 +369,7 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		consumerDone <- consumer(ctx, personal.EventXiaodingTaskAvailable, InternalPersonalEventCallbacks{
+		consumerDone <- consumeRunnerEvents(ctx, consumer, InternalPersonalEventCallbacks{
 			SourceID: runnerPersonalStreamSourceID(binding.DeviceID),
 			OnReady: func() {
 				select {
@@ -518,6 +519,23 @@ func runnerPersonalTransportReady(status transport.StatusSource) bool {
 		(status.State == "degraded" && status.Source == "inferred"))
 }
 
+// consumeRunnerEvents restarts the stream when it lost the race for the shared
+// login lock. Other dws processes hold that lock only briefly, so this must
+// not end a runner that is otherwise healthy.
+func consumeRunnerEvents(ctx context.Context, consumer InternalPersonalEventConsumer, callbacks InternalPersonalEventCallbacks) error {
+	for {
+		err := consumer(ctx, personal.EventXiaodingTaskAvailable, callbacks)
+		if err == nil || !strings.Contains(err.Error(), "timeout acquiring token lock") {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(runnerLockRetryDelay):
+		}
+	}
+}
+
 func runnerConsumerExitError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return nil
@@ -568,7 +586,7 @@ func (w *runnerWorker) setServerBotsEnabled(enabled bool) {
 	}
 	w.botsPayload = ""
 	w.botsContentKey = ""
-	w.proactiveNotifyEnabled.Store(false)
+	w.storeProactiveNotifyEnabled(false)
 }
 
 func effectiveProactiveNotifyEnabled(flag *bool, configJSON string) (bool, bool) {
@@ -597,15 +615,28 @@ func (w *runnerWorker) setServerProactiveNotifyEnabled(enabled bool) {
 	if _, isOrca := w.fwd.(*orcaForwarder); !isOrca || !w.botsEnabled.Load() || !w.supportsOrcaProactiveNotify() {
 		enabled = false
 	}
-	prev := w.proactiveNotifyEnabled.Swap(enabled)
-	if enabled && !prev {
+	if w.storeProactiveNotifyEnabled(enabled) && enabled {
 		w.triggerProactiveNotifyScan()
 	}
 }
 
+// storeProactiveNotifyEnabled reports whether the state changed. A supervisor
+// reads the printed line: being connected does not mean notifications are on.
+func (w *runnerWorker) storeProactiveNotifyEnabled(enabled bool) bool {
+	if w.proactiveNotifyEnabled.Swap(enabled) == enabled {
+		return false
+	}
+	state := "off"
+	if enabled {
+		state = "on"
+	}
+	fmt.Fprintln(os.Stderr, "[runner] orca_notify="+state)
+	return true
+}
+
 func (w *runnerWorker) disableUnsupportedProactiveNotify() {
 	w.proactiveNotifyUnsupported.Store(true)
-	w.proactiveNotifyEnabled.Store(false)
+	w.storeProactiveNotifyEnabled(false)
 }
 
 func (w *runnerWorker) triggerProactiveNotifyScan() {
