@@ -70,16 +70,18 @@ func newDevRunnerCommand() *cobra.Command {
 		RunE:              groupRunE,
 	}
 	newGroupCommand(root)
-	status, stop := newRunnerStatusCommand(), newRunnerStopCommand()
-	for _, cmd := range []*cobra.Command{status, stop} {
+	connect, status, stop := newRunnerConnectCommand(), newRunnerStatusCommand(), newRunnerStopCommand()
+	// The supervisor only keeps the worker alive, also right after a login without
+	// a network. The worker itself is checked.
+	for cmd, local := range map[*cobra.Command]string{connect: daemonSuperviseFlag, status: cli.GrayLocalAlways, stop: cli.GrayLocalAlways} {
 		if cmd.Annotations == nil {
 			cmd.Annotations = map[string]string{}
 		}
-		cmd.Annotations[cli.GrayLocal] = "true"
+		cmd.Annotations[cli.GrayLocal] = local
 	}
 	root.AddCommand(
 		newRunnerDetectCommand(),
-		newRunnerConnectCommand(),
+		connect,
 		newRunnerListCommand(),
 		status,
 		stop,

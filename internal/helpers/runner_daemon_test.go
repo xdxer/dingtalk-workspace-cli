@@ -492,4 +492,20 @@ func TestRunnerStatusAndStopWorkOffline(t *testing.T) {
 	if strings.Contains(asked, "status") || strings.Contains(asked, "stop") {
 		t.Errorf("local commands asked the server: %s", asked)
 	}
+
+	connect, _, err := newDevRunnerCommand().Find([]string{"connect"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := connect.Flags().Set(daemonSuperviseFlag, "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.CheckGrayExecution(connect, offline); err != nil {
+		t.Errorf("the supervisor must start without a network: %v", err)
+	}
+	for _, arg := range buildWorkerArgs([]string{"dev", "runner", "connect", "--daemon", "--daemon-supervise"}) {
+		if strings.Contains(arg, daemonSuperviseFlag) {
+			t.Error("the worker would skip the online check")
+		}
+	}
 }

@@ -408,3 +408,35 @@ func assertAdjacentDirectory(t *testing.T, path, root string) {
 		t.Fatalf("resource %q is outside directory %q", path, root)
 	}
 }
+
+func TestAdjacentRemovesAbandonedStages(t *testing.T) {
+	container, err := BuildContainer(writePayloadFixture(t, "linux", "amd64"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	outside := t.TempDir()
+	for _, name := range []string{stagePrefix + "1", stagePrefix + "2", "keep"} {
+		if err := os.MkdirAll(filepath.Join(root, name, "sub"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outside, "data"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, stagePrefix+"link")); err != nil {
+		t.Skip(err)
+	}
+	if _, err := MaterializeAdjacent(container, root, "linux", "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	left, _ := filepath.Glob(filepath.Join(root, stagePrefix+"*"))
+	if len(left) != 1 || filepath.Base(left[0]) != stagePrefix+"link" {
+		t.Errorf("stages left behind: %v", left)
+	}
+	for _, path := range []string{filepath.Join(root, "keep", "sub"), filepath.Join(outside, "data")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("removed something else: %v", err)
+		}
+	}
+}

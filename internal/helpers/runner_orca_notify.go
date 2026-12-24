@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,10 +48,12 @@ const (
 	orcaNotifyDoneMaxLines         = 10
 	orcaNotifyDoneNoteMaxRunes     = 200
 	orcaNotifyDoneLineNoteMaxRunes = 60
+	orcaNotifyDoneListMaxRunes     = 520 // the server shows 600
 )
 
 var (
 	errProactiveBotChatFenced = errors.New("orca bot chat is fenced")
+	orcaNotifyLinkPattern     = regexp.MustCompile(`https?://[!-~]+`)
 
 	orcaNotifyPollInterval       = 15 * time.Second
 	orcaNotifyAutomationCacheTTL = 60 * time.Second
@@ -1311,19 +1314,20 @@ func composeDoneItemsNotice(items []runnerNotifyRequest) runnerNotifyRequest {
 	if len(items) == 1 {
 		title := out.Title
 		out.Title = "已完成"
-		out.Summary = strings.TrimSpace(title + "\n\n" + truncateRunes(note(items[0]), orcaNotifyDoneNoteMaxRunes))
+		out.Summary = strings.TrimSpace(title + "\n\n" + truncateNoteKeepingLinks(note(items[0]), orcaNotifyDoneNoteMaxRunes))
 		return out
 	}
 
 	ids := make([]string, 0, len(items))
 	lines := make([]string, 0, orcaNotifyDoneMaxLines+1)
-	omitted := false
-	for i, item := range items {
+	omitted, size, more := false, 0, 0
+	for _, item := range items {
 		ids = append(ids, item.EventID)
 		if item.ChatID != out.ChatID {
 			out.ChatID = ""
 		}
-		if i >= orcaNotifyDoneMaxLines {
+		if more > 0 || len(lines) >= orcaNotifyDoneMaxLines {
+			more++
 			continue
 		}
 		line := firstNonEmpty(item.Title, item.Summary)
@@ -1334,9 +1338,13 @@ func composeDoneItemsNotice(items []runnerNotifyRequest) runnerNotifyRequest {
 				line += "：" + text
 			}
 		}
+		if size += utf8.RuneCountInString(line); size > orcaNotifyDoneListMaxRunes && len(lines) > 0 {
+			more++
+			continue
+		}
 		lines = append(lines, "- "+line)
 	}
-	if more := len(items) - orcaNotifyDoneMaxLines; more > 0 {
+	if more > 0 {
 		lines = append(lines, fmt.Sprintf("- 另有 %d 项", more))
 		omitted = true
 	}
@@ -1352,6 +1360,52 @@ func composeDoneItemsNotice(items []runnerNotifyRequest) runnerNotifyRequest {
 	sum := sha256.Sum256([]byte(strings.Join(ids, "\x00")))
 	out.EventID = "items:done:" + hex.EncodeToString(sum[:16])
 	return out
+}
+
+// truncateNoteKeepingLinks shortens a note without breaking a link in two.
+func truncateNoteKeepingLinks(text string, maxRunes int) string {
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	cut := len(string(runes[:maxRunes]))
+	for _, link := range orcaNotifyLinkPattern.FindAllStringIndex(text, -1) {
+		if link[0] < cut && cut < link[1] {
+			cut = link[1]
+		}
+	}
+	if cut == len(text) {
+		return text
+	}
+	return strings.TrimSpace(text[:cut]) + " …"
+}
+
+// dropReopenedItems forgets held items that are open again or were closed anew,
+// so the owner is not told that something is finished while it waits for them.
+// Leaving the done list proves nothing, because that list is limited.
+func (f *orcaForwarder) dropReopenedItems(ctx context.Context, ledger *orcaNotifyLedgerState, active map[string]bool, nowMs int64) bool {
+	dropped := false
+	for id, held := range ledger.Pending {
+		if held == nil || !held.Held || active[id] {
+			continue
+		}
+		uid, _, _ := strings.Cut(strings.TrimPrefix(id, "item:"), ":done:")
+		callCtx, cancel := context.WithTimeout(ctx, orcaNotifyCallTimeout)
+		res := f.call(callCtx, []string{"bot", "item", "show", uid})
+		cancel()
+		var out struct {
+			Item orcaBotItemRecord `json:"item"`
+		}
+		if !res.parsed || !res.env.OK || json.Unmarshal(res.env.Result, &out) != nil || out.Item.UID != uid {
+			continue
+		}
+		if doneItemNotifyEventID(out.Item) != id {
+			ledger.SeenEvents[id] = nowMs
+			delete(ledger.Pending, id)
+			dropped = true
+		}
+	}
+	return dropped
 }
 
 // releaseHeldDoneItems replaces the held items of every bot whose oldest one has
@@ -1897,6 +1951,9 @@ func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaF
 			pending.NextAttemptMs += orcaNotifyDoneWindow.Milliseconds()
 		}
 		ledger.Pending[ev.EventID] = pending
+		dirty = true
+	}
+	if f.dropReopenedItems(ctx, ledger, activeEvents, nowMs) {
 		dirty = true
 	}
 	if releaseHeldDoneItems(ledger, nowMs) {

@@ -16,8 +16,12 @@ const GrayCommand = "dws.gray.command"
 
 // GrayLocal marks a command that only manages what already runs on this
 // computer. It must work without a network, so it skips the online check. It
-// stays hidden from accounts outside the gray.
-const GrayLocal = "dws.gray.local"
+// stays hidden from accounts outside the gray. The value is GrayLocalAlways, or
+// the name of a bool flag that makes the command local.
+const (
+	GrayLocal       = "dws.gray.local"
+	GrayLocalAlways = "*"
+)
 
 // GrayCachedProduct opts a product into cached discovery and execution with a
 // refresh when the account has no current decision.
@@ -73,9 +77,21 @@ func (r grayRule) allows(g GrayGrants) bool {
 	return includesGray(g.Products, r.product) && includesGray(g.Commands, r.command)
 }
 
+func runsLocally(cmd *cobra.Command) bool {
+	switch name := cmd.Annotations[GrayLocal]; name {
+	case "":
+		return false
+	case GrayLocalAlways:
+		return true
+	default:
+		set, err := cmd.Flags().GetBool(name)
+		return err == nil && set
+	}
+}
+
 func CheckGrayExecution(cmd *cobra.Command, access GrayAccess) error {
 	r := ruleFor(cmd)
-	if r == (grayRule{}) || cmd.Annotations[GrayLocal] != "" {
+	if r == (grayRule{}) || runsLocally(cmd) {
 		return nil
 	}
 	mode := GrayExecute
