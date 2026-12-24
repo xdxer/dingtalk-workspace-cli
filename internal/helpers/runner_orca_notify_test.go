@@ -2456,18 +2456,18 @@ func TestCrossPlatformCoverageOrcaNeedsYouChoiceCard(t *testing.T) {
 			wantTitleIn: strings.Repeat("问", 80),
 		},
 		{
-			name: "over_80_rune_question_must_not_truncate_and_falls_back",
+			name: "question_too_long_for_any_card_falls_back",
 			item: orcaBotItemRecord{UID: "u-over-q", Status: "needs_you", Question: &orcaBotItemQuestionRec{Decisions: []orcaBotItemDecisionRec{{
-				Question: strings.Repeat("问", 81),
+				Question: strings.Repeat("问", 634),
 				Replies:  []orcaBotItemReplyRec{{Label: "同意"}, {Label: "拒绝"}},
 			}}}},
 			wantChoice: false,
 		},
 		{
-			name: "over_40_rune_option_must_not_truncate_and_falls_back",
+			name: "over_100_rune_option_must_not_truncate_and_falls_back",
 			item: orcaBotItemRecord{UID: "u-over-opt", Status: "needs_you", Question: &orcaBotItemQuestionRec{Decisions: []orcaBotItemDecisionRec{{
 				Question: "是否执行？",
-				Replies:  []orcaBotItemReplyRec{{Label: strings.Repeat("选", 41)}, {Label: "暂缓"}},
+				Replies:  []orcaBotItemReplyRec{{Label: strings.Repeat("选", 101)}, {Label: "暂缓"}},
 			}}}},
 			wantChoice: false,
 		},

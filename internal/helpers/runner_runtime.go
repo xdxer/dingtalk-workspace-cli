@@ -302,6 +302,8 @@ func (w *runnerWorker) logError(stage, taskID, code string, err error) {
 		detail += fmt.Sprintf(" exit=%d", exit.ExitCode())
 	case errors.Is(err, context.DeadlineExceeded):
 		detail += " timeout=true"
+	case isLoginLockBusy(err):
+		detail += " reason=login_lock_busy"
 	}
 	fmt.Fprintf(os.Stderr, "[runner] %s level=error stage=%s channel=%s code=%s%s\n",
 		time.Now().UTC().Format(time.RFC3339), stage, channel, code, detail)
@@ -525,7 +527,7 @@ func runnerPersonalTransportReady(status transport.StatusSource) bool {
 func consumeRunnerEvents(ctx context.Context, consumer InternalPersonalEventConsumer, callbacks InternalPersonalEventCallbacks) error {
 	for {
 		err := consumer(ctx, personal.EventXiaodingTaskAvailable, callbacks)
-		if err == nil || !strings.Contains(err.Error(), "timeout acquiring token lock") {
+		if !isLoginLockBusy(err) {
 			return err
 		}
 		select {

@@ -75,6 +75,15 @@ type orcaBotItemDecisionRec struct {
 	Multi    bool                  `json:"multi"`
 }
 
+// Kept just under the card limits enforced by the server, which falls back to
+// Markdown when a card does not fit.
+const (
+	orcaChoiceTitleMaxRunes   = 80
+	orcaChoiceTextMaxBytes    = 480
+	orcaChoiceContextMaxBytes = 1900
+	orcaChoiceOptionMaxRunes  = 100
+)
+
 type orcaNotifyChoicePayload struct {
 	Tags        []string `json:"tags,omitempty"`
 	Title       string   `json:"title"`
@@ -905,7 +914,7 @@ func extractNeedsYouChoiceContext(item orcaBotItemRecord, questionPrompt string,
 			body = detailBlock
 		}
 	}
-	return truncateUTF8Bytes(strings.TrimSpace(body), 1900)
+	return truncateUTF8Bytes(strings.TrimSpace(body), orcaChoiceContextMaxBytes)
 }
 
 func buildNeedsYouChoicePayload(bot runnerOrcaBotInfo, item orcaBotItemRecord) *orcaNotifyChoicePayload {
@@ -918,7 +927,7 @@ func buildNeedsYouChoicePayload(bot runnerOrcaBotInfo, item orcaBotItemRecord) *
 		return nil
 	}
 	title := sanitizeOrcaBotText(dec.Question, 0)
-	if title == "" || utf8.RuneCountInString(title) > 80 {
+	if title == "" || len(title) > orcaChoiceContextMaxBytes {
 		return nil
 	}
 	options := make([]string, 0, len(dec.Replies))
@@ -926,7 +935,7 @@ func buildNeedsYouChoicePayload(bot runnerOrcaBotInfo, item orcaBotItemRecord) *
 	var recommended *int
 	for i, reply := range dec.Replies {
 		label := sanitizeOrcaBotText(reply.Label, 0)
-		if label == "" || utf8.RuneCountInString(label) > 40 {
+		if label == "" || utf8.RuneCountInString(label) > orcaChoiceOptionMaxRunes {
 			return nil
 		}
 		if _, dup := seen[label]; dup {
@@ -955,8 +964,26 @@ func buildNeedsYouChoicePayload(bot runnerOrcaBotInfo, item orcaBotItemRecord) *
 	default:
 		subtitle = itemTitle
 	}
-	subtitle = truncateUTF8Bytes(subtitle, 480)
+	subtitle = truncateUTF8Bytes(subtitle, orcaChoiceTextMaxBytes)
 	ctxBody := extractNeedsYouChoiceContext(item, dec.Question, dec.Replies)
+	if utf8.RuneCountInString(title) > orcaChoiceTitleMaxRunes {
+		// A long question reads badly as a headline. Lead with the item and
+		// show the whole question below it, never a truncated one.
+		question := title
+		title = itemTitle
+		if item.Number > 0 {
+			title = strings.TrimSpace(fmt.Sprintf("#%d %s", item.Number, itemTitle))
+		}
+		title = sanitizeOrcaBotText(title, orcaChoiceTitleMaxRunes)
+		if title == "" {
+			title = "需要你确认"
+		}
+		subtitle = question
+		if len(question) > orcaChoiceTextMaxBytes {
+			subtitle = "问题较长，点“查看更多”看全文"
+			ctxBody = truncateUTF8Bytes(strings.TrimSpace(question+"\n\n"+ctxBody), orcaChoiceContextMaxBytes)
+		}
+	}
 
 	return &orcaNotifyChoicePayload{
 		Tags:        tags,
@@ -1506,7 +1533,7 @@ func (w *runnerWorker) collectProactiveEvents(ctx context.Context, f *orcaForwar
 					seen[eventID] = true
 					continue
 				}
-				if isOrcaAgentMailPrompt(ag.Prompt) || chatTurnCoveredByItem(coveredChatTimes[chatID], doneAt) {
+				if !orcaChatTurnNotifyEnabled() || isOrcaAgentMailPrompt(ag.Prompt) || chatTurnCoveredByItem(coveredChatTimes[chatID], doneAt) {
 					ledger.SeenEvents[eventID] = nowMs
 					seen[eventID] = true
 					continue

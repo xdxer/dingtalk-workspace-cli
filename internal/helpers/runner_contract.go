@@ -407,6 +407,11 @@ func (mcpRunnerBridgeClient) NotifyOwner(ctx context.Context, req runnerNotifyRe
 // Never register again or replay an ambiguous transport error.
 func callRunnerMCP(ctx context.Context, tool string, req any, dest any) error {
 	err := callRunnerMCPOnce(ctx, tool, req, dest)
+	// Losing the race for the shared login lock means nothing was sent, so any
+	// call can be repeated. Each attempt already waits for the lock itself.
+	for attempt := 0; attempt < 2 && isLoginLockBusy(err) && ctx.Err() == nil; attempt++ {
+		err = callRunnerMCPOnce(ctx, tool, req, dest)
+	}
 	if err == nil {
 		return nil
 	}
@@ -431,6 +436,12 @@ func callRunnerMCP(ctx context.Context, tool string, req any, dest any) error {
 		err = callRunnerMCPOnce(ctx, tool, req, dest)
 	}
 	return err
+}
+
+// isLoginLockBusy reports that other dws processes held the shared login lock
+// for the whole wait, before any request was made.
+func isLoginLockBusy(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "timeout acquiring token lock")
 }
 
 func runnerBindingLookupMiss(err error) bool {

@@ -33,6 +33,7 @@ const (
 	runnerCapOrcaBots        = "orca_bots"
 	orcaBotSessionPrefix     = "orca-bot:"
 	orcaBotsLocalEnableEnv   = "DWS_ORCA_BOTS"
+	orcaChatTurnNotifyEnv    = "DWS_ORCA_CHAT_TURN_NOTIFY"
 	runnerMaxOrcaBotsCount   = 32
 	runnerMaxOrcaBotsBytes   = 16 * 1024
 	runnerOrcaBotNameMax     = 64
@@ -97,11 +98,22 @@ type runnerOrcaBotRoute struct {
 // Even when locally enabled, DWS never discovers or uploads local Bots until
 // the server explicitly grants orcaBotsEnabled=true.
 func orcaBotLocalEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(orcaBotsLocalEnableEnv))) {
+	return !envDisabled(orcaBotsLocalEnableEnv)
+}
+
+// orcaChatTurnNotifyEnabled allows opting out of a notification after every
+// finished chat turn via DWS_ORCA_CHAT_TURN_NOTIFY=0|false|off|no. Decisions,
+// finished items and automations are still reported.
+func orcaChatTurnNotifyEnabled() bool {
+	return !envDisabled(orcaChatTurnNotifyEnv)
+}
+
+func envDisabled(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
 	case "0", "false", "off", "no":
-		return false
-	default:
 		return true
+	default:
+		return false
 	}
 }
 

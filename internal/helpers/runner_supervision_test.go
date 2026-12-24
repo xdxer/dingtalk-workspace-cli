@@ -22,6 +22,7 @@ import (
 
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/event/transport"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/testseam"
+	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/pkg/edition"
 )
 
 func runSupervisedRunner(t *testing.T, consumer InternalPersonalEventConsumer) (string, error) {
@@ -79,5 +80,96 @@ func TestRunnerPrintsNotifyStateOnlyWhenItChanges(t *testing.T) {
 	})
 	if stderr != "[runner] orca_notify=on\n[runner] orca_notify=off\n" {
 		t.Fatalf("stderr=%q", stderr)
+	}
+}
+
+func TestLongQuestionStaysOnTheCardInFull(t *testing.T) {
+	build := func(question string) *orcaNotifyChoicePayload {
+		return buildNeedsYouChoicePayload(runnerOrcaBotInfo{ID: "bot-1", Name: "Bot"}, orcaBotItemRecord{
+			UID: "u1", Number: 12, Title: "发布新版本", Status: "needs_you",
+			Question: &orcaBotItemQuestionRec{Decisions: []orcaBotItemDecisionRec{{
+				Question: question,
+				Replies:  []orcaBotItemReplyRec{{Label: strings.Repeat("选", 100)}, {Label: "暂缓"}},
+			}}},
+		})
+	}
+	long := strings.Repeat("问", 81)
+	if c := build(long); c == nil || c.Title != "#12 发布新版本" || c.Text != long {
+		t.Fatalf("long question: %+v", c)
+	}
+	longer := strings.Repeat("问", 200)
+	if c := build(longer); c == nil || c.Title != "#12 发布新版本" || !strings.Contains(c.Text, "查看更多") || !strings.HasPrefix(c.Context, longer) {
+		t.Fatalf("question beyond the body limit: %+v", c)
+	}
+	if c := build("发布吗？"); c == nil || c.Title != "发布吗？" || c.Text != "事项 #12 · 发布新版本" {
+		t.Fatalf("short question changed: %+v", c)
+	}
+}
+
+func TestChatTurnNotifyOptOutKeepsDecisions(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		if off {
+			t.Setenv("DWS_ORCA_CHAT_TURN_NOTIFY", "0")
+		}
+		steps := []orcaStep{
+			orcaOK("bot list", `{"bots":[{"id":"bot-1","name":"B1"}]}`),
+			orcaOK("bot item list --bot bot-1 --status needs-you --limit 50", `{"items":[{"uid":"u1","number":1,"title":"T","status":"needs_you","lastEventId":"e1"}]}`),
+			orcaOK("bot item list --bot bot-1 --status done --limit 20", `{"items":[]}`),
+			orcaOK("automations list", `{"automations":[]}`),
+			orcaOK("worktree ps", `{"worktrees":[{"botHome":true,"bot":"B1","agents":[{"orcaSessionId":"c-ok","state":"done","prompt":"看看架构","stateStartedAt":109}]}]}`),
+		}
+		if !off {
+			steps = append(steps, orcaOK("agent read orca_session_id:c-ok --limit 100", `{"state":"done","entries":[{"kind":"message","role":"user","text":"看看架构"},{"kind":"message","role":"assistant","text":"看完了"}]}`))
+		}
+		f := scriptedOrca(t, steps...)
+		w := &runnerWorker{binding: runnerBinding{BindingID: "b1", Channel: "orca", Profile: "p1"}}
+		ledger := &orcaNotifyLedgerState{
+			Version: orcaNotifyLedgerVersion, BaselineDone: true, DoneItemsBaselineDone: true, ChatTurnsBaselineDone: true,
+			SeenEvents: map[string]int64{}, Pending: map[string]*orcaNotifyPendingItem{},
+		}
+		events, _, _ := w.collectProactiveEvents(t.Context(), f, ledger, 1_700_000_500_000)
+		var needsYou, chatTurns int
+		for _, ev := range events {
+			if ev.Kind == runnerNotifyKindNeedsYou {
+				needsYou++
+			} else if isChatTurnNotifyRequest(ev) {
+				chatTurns++
+			}
+		}
+		want := 1
+		if off {
+			want = 0
+		}
+		if needsYou != 1 || chatTurns != want {
+			t.Fatalf("off=%v needsYou=%d chatTurns=%d events=%+v", off, needsYou, chatTurns, events)
+		}
+	}
+}
+
+type busyLockCaller struct {
+	runnerFakeMCPCaller
+	busy, calls int
+}
+
+func (c *busyLockCaller) CallTool(ctx context.Context, server, tool string, args map[string]any) (*edition.ToolResult, error) {
+	if c.calls++; c.calls <= c.busy {
+		return nil, errors.New("acquiring file lock: timeout acquiring token lock after 10s (another dws process may be running)")
+	}
+	return c.runnerFakeMCPCaller.CallTool(ctx, server, tool, args)
+}
+
+func TestRunnerCallRepeatsOnlyWhileLoginLockIsBusy(t *testing.T) {
+	for _, tc := range []struct {
+		busy, wantCalls int
+		wantErr         bool
+	}{{0, 1, false}, {2, 3, false}, {9, 3, true}} {
+		caller := &busyLockCaller{busy: tc.busy, runnerFakeMCPCaller: runnerFakeMCPCaller{responses: map[string][]string{
+			runnerToolRegister: {`{"success":true,"data":{"bindingId":"b1"}}`},
+		}}}
+		InitDepsForTest(t, caller)
+		_, err := newRunnerBridgeClient().Register(t.Context(), runnerRegisterRequest{BindingID: "b1"})
+		if caller.calls != tc.wantCalls || (err != nil) != tc.wantErr {
+			t.Fatalf("busy=%d calls=%d err=%v", tc.busy, caller.calls, err)
+		}
 	}
 }
