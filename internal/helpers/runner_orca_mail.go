@@ -37,7 +37,7 @@ const (
 	orcaMailPageSize  = 50
 	orcaMailReadTries = 3
 
-	orcaMailNote = "\n\n（这是主人在钉钉单聊里发来的。用 `orca orchestration reply` 回这封信，主人在钉钉里就能看到，不用再另外发钉钉。回信是写给主人的，请用“你”称呼。）"
+	orcaMailNote = "\n\n（这是主人在钉钉单聊里发来的。用 `orca orchestration reply` 回这封信，主人在钉钉里就能看到，不用再另外发钉钉。要问主人什么也写在回信里，Orca 里弹出的提问主人在手机上看不到。回信是写给主人的，请用“你”称呼。）"
 )
 
 var (
