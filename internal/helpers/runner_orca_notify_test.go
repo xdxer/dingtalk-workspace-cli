@@ -724,6 +724,7 @@ func TestCrossPlatformCoverageCollectProactiveEventsEdgeCases(t *testing.T) {
 }
 
 func TestCrossPlatformCoverageOrcaProactiveNotifyCycleAndLoop(t *testing.T) {
+	testseam.Swap(t, &orcaNotifyDoneWindow, 0)
 	cfgDir := t.TempDir()
 	testseam.Swap(t, &runnerConfigDir, func() string { return cfgDir })
 	now := time.Unix(1_700_000_000, 0)
@@ -1685,6 +1686,7 @@ func TestCrossPlatformCoverageOrcaProactiveNotifyPerChatFIFOAndHeartbeatRollingR
 }
 
 func TestCrossPlatformCoverageOrcaNotifySeenEventsLRURefreshStaleCutoffAndFailClosedDetail(t *testing.T) {
+	testseam.Swap(t, &orcaNotifyDoneWindow, 0)
 	t.Setenv("DWS_CONFIG_DIR", t.TempDir())
 	t.Setenv("DWS_ORCA_BOTS_ENABLED", "true")
 
@@ -1774,7 +1776,7 @@ func TestCrossPlatformCoverageOrcaNotifySeenEventsLRURefreshStaleCutoffAndFailCl
 	if ledger.SeenEvents["vanished-0000"] != 0 {
 		t.Fatalf("oldest vanished entry should have been evicted")
 	}
-	if len(client.notifies) != 1 || client.notifies[0].Title != "Fresh Done" {
+	if len(client.notifies) != 1 || client.notifies[0].Summary != "Fresh Done" {
 		t.Fatalf("expected only Fresh Done sent, got %+v", client.notifies)
 	}
 

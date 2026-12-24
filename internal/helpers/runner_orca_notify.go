@@ -15,6 +15,8 @@ package helpers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +44,9 @@ const (
 	orcaNotifyMaxSeenEvents        = 2048
 	orcaNotifyMaxOwnerClosed       = 256
 	orcaNotifyMaxAttempts          = 12
+	orcaNotifyDoneMaxLines         = 10
+	orcaNotifyDoneNoteMaxRunes     = 200
+	orcaNotifyDoneLineNoteMaxRunes = 60
 )
 
 var (
@@ -55,6 +60,8 @@ var (
 	orcaNotifyRetryBase          = 15 * time.Second
 	orcaNotifyRetryMax           = 5 * time.Minute
 	orcaNotifyMaxEventAge        = 7 * 24 * time.Hour
+	// Items that one bot finishes within this time reach the owner as one message.
+	orcaNotifyDoneWindow = time.Minute
 )
 
 type orcaNotifyAutomationCache struct {
@@ -267,6 +274,8 @@ type orcaNotifyPendingItem struct {
 	Request       runnerNotifyRequest `json:"request"`
 	Attempts      int                 `json:"attempts"`
 	NextAttemptMs int64               `json:"nextAttemptMs"`
+	// Held marks a finished item that waits to be merged with its neighbours.
+	Held bool `json:"held,omitempty"`
 }
 
 type orcaNotifyLedgerState struct {
@@ -1283,6 +1292,95 @@ func buildAutomationRunNotifyRequest(
 	}, true
 }
 
+// composeDoneItemsNotice writes one message for items that a bot finished close
+// together. Closing notes are often work logs, so a list keeps only short ones.
+func composeDoneItemsNotice(items []runnerNotifyRequest) runnerNotifyRequest {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].OccurredAtMs != items[j].OccurredAtMs {
+			return items[i].OccurredAtMs < items[j].OccurredAtMs
+		}
+		return items[i].EventID < items[j].EventID
+	})
+	note := func(item runnerNotifyRequest) string {
+		if item.Summary == item.Title {
+			return ""
+		}
+		return strings.TrimSpace(item.Summary)
+	}
+	out := items[len(items)-1]
+	if len(items) == 1 {
+		title := out.Title
+		out.Title = "已完成"
+		out.Summary = strings.TrimSpace(title + "\n\n" + truncateRunes(note(items[0]), orcaNotifyDoneNoteMaxRunes))
+		return out
+	}
+
+	ids := make([]string, 0, len(items))
+	lines := make([]string, 0, orcaNotifyDoneMaxLines+1)
+	omitted := false
+	for i, item := range items {
+		ids = append(ids, item.EventID)
+		if item.ChatID != out.ChatID {
+			out.ChatID = ""
+		}
+		if i >= orcaNotifyDoneMaxLines {
+			continue
+		}
+		line := firstNonEmpty(item.Title, item.Summary)
+		if text := note(item); text != "" {
+			if strings.Contains(text, "\n") || utf8.RuneCountInString(text) > orcaNotifyDoneLineNoteMaxRunes {
+				omitted = true
+			} else {
+				line += "：" + text
+			}
+		}
+		lines = append(lines, "- "+line)
+	}
+	if more := len(items) - orcaNotifyDoneMaxLines; more > 0 {
+		lines = append(lines, fmt.Sprintf("- 另有 %d 项", more))
+		omitted = true
+	}
+	out.Title = fmt.Sprintf("完成 %d 项", len(items))
+	out.Summary = strings.Join(lines, "\n")
+	if omitted {
+		hint := "详情在 Orca 里看。"
+		if out.ChatID != "" {
+			hint = "想看哪项的详情，引用这条消息问就行。"
+		}
+		out.Summary += "\n\n" + hint
+	}
+	sum := sha256.Sum256([]byte(strings.Join(ids, "\x00")))
+	out.EventID = "items:done:" + hex.EncodeToString(sum[:16])
+	return out
+}
+
+// releaseHeldDoneItems replaces the held items of every bot whose oldest one has
+// waited long enough by a single message. The message is stored before it is
+// sent, so a retry repeats the same event.
+func releaseHeldDoneItems(ledger *orcaNotifyLedgerState, nowMs int64) bool {
+	held := make(map[string][]runnerNotifyRequest)
+	due := make(map[string]bool)
+	for _, item := range ledger.Pending {
+		if item == nil || !item.Held {
+			continue
+		}
+		held[item.Request.BotID] = append(held[item.Request.BotID], item.Request)
+		if item.NextAttemptMs <= nowMs {
+			due[item.Request.BotID] = true
+		}
+	}
+	for botID := range due {
+		for _, req := range held[botID] {
+			delete(ledger.Pending, req.EventID)
+			ledger.SeenEvents[req.EventID] = nowMs
+		}
+		notice := composeDoneItemsNotice(held[botID])
+		delete(ledger.SeenEvents, notice.EventID)
+		ledger.Pending[notice.EventID] = &orcaNotifyPendingItem{Request: notice, NextAttemptMs: nowMs}
+	}
+	return len(due) > 0
+}
+
 func sanitizeOrcaNotifyMultiline(raw string, maxRunes int) string {
 	cleaned := strings.ReplaceAll(raw, "\r\n", "\n")
 	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
@@ -1793,10 +1891,15 @@ func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaF
 			dirty = true
 			continue
 		}
-		ledger.Pending[ev.EventID] = &orcaNotifyPendingItem{
-			Request:       ev,
-			NextAttemptMs: nowMs,
+		pending := &orcaNotifyPendingItem{Request: ev, NextAttemptMs: nowMs}
+		if isDoneItemNotifyRequest(ev) {
+			pending.Held = true
+			pending.NextAttemptMs += orcaNotifyDoneWindow.Milliseconds()
 		}
+		ledger.Pending[ev.EventID] = pending
+		dirty = true
+	}
+	if releaseHeldDoneItems(ledger, nowMs) {
 		dirty = true
 	}
 	if complete {
@@ -1815,7 +1918,7 @@ func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaF
 
 	pendingIDs := make([]string, 0, len(ledger.Pending))
 	for id, item := range ledger.Pending {
-		if item != nil {
+		if item != nil && !item.Held {
 			pendingIDs = append(pendingIDs, id)
 		}
 	}
