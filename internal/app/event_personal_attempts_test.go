@@ -157,8 +157,8 @@ func TestCrossPlatformCoveragePersonalSubscriptionProtectionCoversAllPublicEvent
 		}
 	}
 
-	if publicCount != 76 {
-		t.Fatalf("public personal events = %d, want 76 (16 IM + 7 OA + 10 yida + 2 VoIP + 3 Todo + 1 card + 3 contact + 2 minutes + 1 mail + 1 calendar + 4 meeting + 11 drive + 15 aitable)", publicCount)
+	if publicCount != 77 {
+		t.Fatalf("public personal events = %d, want 77 (16 IM + 7 OA + 10 yida + 2 VoIP + 3 Todo + 1 card + 3 contact + 2 minutes + 1 mail + 1 calendar + 4 meeting + 11 drive + 15 aitable + 1 local)", publicCount)
 	}
 	for _, ruleType := range []string{"at", "all", "singleChat", "sender", "group", "resource"} {
 		if !ruleTypes[ruleType] {
