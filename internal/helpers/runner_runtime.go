@@ -470,11 +470,12 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 		return err
 	}
 	registered = true
-	binding.Health.onConnected()
-	_ = binding.Health.flush()
 	w.setServerBotsEnabled(regResp.OrcaBotsEnabled)
 	proactiveEnabled, _ := effectiveProactiveNotifyEnabled(regResp.ProactiveNotifyEnabled, regResp.ConfigJSON)
 	w.setServerProactiveNotifyEnabled(proactiveEnabled)
+	// The command that started this worker waits for this file.
+	binding.Health.onConnected()
+	_ = binding.Health.flush()
 	if regResp.BindingLimitReached {
 		fmt.Fprintln(os.Stderr, "[runner] 注册成功。跨企业合计 10 个绑定已满，离线也占名额。可在原企业对小钉说“看看我的本机节点”，核对后再说“解绑节点「旧电脑」”。也可用 dws --profile <原企业> dev runner list --include-offline 和 dev runner unbind --binding-id <ID>。")
 	}
@@ -646,6 +647,9 @@ func (w *runnerWorker) storeProactiveNotifyEnabled(enabled bool) bool {
 		state = "on"
 	}
 	fmt.Fprintln(os.Stderr, "[runner] orca_notify="+state)
+	if _, isOrca := w.fwd.(*orcaForwarder); isOrca {
+		w.binding.Health.touch(func(hb *connectHeartbeat) { hb.OrcaNotify = state })
+	}
 	return changed
 }
 

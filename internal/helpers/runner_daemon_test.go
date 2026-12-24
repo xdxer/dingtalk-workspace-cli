@@ -509,3 +509,42 @@ func TestRunnerStatusAndStopWorkOffline(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerStatusSaysWhetherNotifyIsOn(t *testing.T) {
+	runnerDaemonTestDirs(t)
+	now := time.Now().Unix()
+	daemonProcessAlive = func(int) bool { return true }
+	testseam.Swap(t, &runnerDaemonCommandLine, func(int) (string, error) {
+		return "dws dev runner connect --daemon-supervise --binding-id=lr-off", nil
+	})
+	seedRunnerDaemon(t, "lr-off", "Off", os.Getpid(), connectHeartbeat{Pid: os.Getpid(), StartUnix: now, ConnectedUnix: now, OrcaNotify: "off"})
+	items, err := listRunnerDaemons()
+	if err != nil || len(items) != 1 || items[0].State != "connected" || items[0].Notify != "off" {
+		t.Fatalf("items=%+v err=%v", items, err)
+	}
+	binding := runnerBinding{Name: "Off", Options: connectAgentOptions{OrcaBot: "66"}}
+	if guide := runnerDaemonGuide("connected", "off", binding); !strings.Contains(guide, "主动通知还没开通") {
+		t.Errorf("guide=%q", guide)
+	}
+	for _, notify := range []string{"on", ""} {
+		if guide := runnerDaemonGuide("connected", notify, binding); strings.Contains(guide, "主动通知") && strings.Contains(guide, "没开通") {
+			t.Errorf("notify=%q guide=%q", notify, guide)
+		}
+	}
+}
+
+func TestNotifyStateReachesTheStatusFileOnlyForOrca(t *testing.T) {
+	health := &connectHealth{dir: t.TempDir()}
+	captureDocFragmentStderr(t, func() {
+		(&runnerWorker{binding: runnerBinding{Health: health}}).storeProactiveNotifyEnabled(false)
+	})
+	if health.hb.OrcaNotify != "" {
+		t.Errorf("a node without Orca reports %q", health.hb.OrcaNotify)
+	}
+	captureDocFragmentStderr(t, func() {
+		(&runnerWorker{binding: runnerBinding{Health: health}, fwd: &orcaForwarder{}}).storeProactiveNotifyEnabled(true)
+	})
+	if health.hb.OrcaNotify != "on" {
+		t.Errorf("orca node reports %q", health.hb.OrcaNotify)
+	}
+}

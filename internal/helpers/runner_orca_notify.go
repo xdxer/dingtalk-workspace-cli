@@ -46,6 +46,7 @@ const (
 	orcaNotifyMaxOwnerClosed       = 256
 	orcaNotifyMaxAttempts          = 12
 	orcaNotifyDoneMaxLines         = 10
+	orcaNotifyDoneTitleMaxNumbers  = 5
 	orcaNotifyDoneNoteMaxRunes     = 200
 	orcaNotifyDoneLineNoteMaxRunes = 60
 	orcaNotifyDoneListMaxRunes     = 520 // the server shows 600
@@ -1311,18 +1312,25 @@ func composeDoneItemsNotice(items []runnerNotifyRequest) runnerNotifyRequest {
 		return strings.TrimSpace(item.Summary)
 	}
 	out := items[len(items)-1]
+	// The server hands only this title to the bot with a quoted reply, so it
+	// names the items.
 	if len(items) == 1 {
-		title := out.Title
-		out.Title = "已完成"
-		out.Summary = strings.TrimSpace(title + "\n\n" + truncateNoteKeepingLinks(note(items[0]), orcaNotifyDoneNoteMaxRunes))
+		number, title := splitItemNumber(out.Title)
+		text := note(items[0])
+		out.Title = strings.TrimSpace("已完成 " + number)
+		out.Summary = strings.TrimSpace(title + "\n\n" + truncateNoteKeepingLinks(text, orcaNotifyDoneNoteMaxRunes))
 		return out
 	}
 
 	ids := make([]string, 0, len(items))
 	lines := make([]string, 0, orcaNotifyDoneMaxLines+1)
 	omitted, size, more := false, 0, 0
+	var numbers []string
 	for _, item := range items {
 		ids = append(ids, item.EventID)
+		if number, _ := splitItemNumber(item.Title); number != "" {
+			numbers = append(numbers, number)
+		}
 		if item.ChatID != out.ChatID {
 			out.ChatID = ""
 		}
@@ -1349,6 +1357,9 @@ func composeDoneItemsNotice(items []runnerNotifyRequest) runnerNotifyRequest {
 		omitted = true
 	}
 	out.Title = fmt.Sprintf("完成 %d 项", len(items))
+	if len(numbers) > 0 && len(numbers) <= orcaNotifyDoneTitleMaxNumbers {
+		out.Title += " " + strings.Join(numbers, " ")
+	}
 	out.Summary = strings.Join(lines, "\n")
 	if omitted {
 		hint := "详情在 Orca 里看。"
@@ -1360,6 +1371,15 @@ func composeDoneItemsNotice(items []runnerNotifyRequest) runnerNotifyRequest {
 	sum := sha256.Sum256([]byte(strings.Join(ids, "\x00")))
 	out.EventID = "items:done:" + hex.EncodeToString(sum[:16])
 	return out
+}
+
+// splitItemNumber splits "#12 Fix login" into its number and the rest.
+func splitItemNumber(title string) (number, rest string) {
+	head, tail, _ := strings.Cut(title, " ")
+	if digits := strings.TrimPrefix(head, "#"); digits != head && digits != "" && strings.Trim(digits, "0123456789") == "" {
+		return head, strings.TrimSpace(tail)
+	}
+	return "", title
 }
 
 // truncateNoteKeepingLinks shortens a note without breaking a link in two.

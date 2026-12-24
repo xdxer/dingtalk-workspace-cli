@@ -27,11 +27,11 @@ func TestComposeDoneItemsNotice(t *testing.T) {
 	long := strings.Repeat("log ", 60)
 
 	one := composeDoneItemsNotice([]runnerNotifyRequest{doneItemRequest(1, "c1", long)})
-	if one.Title != "已完成" || !strings.HasPrefix(one.Summary, "#1 Task 1\n\nlog ") || !strings.HasSuffix(one.Summary, "…") ||
+	if one.Title != "已完成 #1" || !strings.HasPrefix(one.Summary, "Task 1\n\nlog ") || !strings.HasSuffix(one.Summary, "…") ||
 		one.EventID != "item:u1:done:1000" || one.ChatID != "c1" {
 		t.Errorf("single item = %+v", one)
 	}
-	if bare := composeDoneItemsNotice([]runnerNotifyRequest{doneItemRequest(1, "c1", "")}); bare.Summary != "#1 Task 1" {
+	if bare := composeDoneItemsNotice([]runnerNotifyRequest{doneItemRequest(1, "c1", "")}); bare.Summary != "Task 1" {
 		t.Errorf("item without a note = %q", bare.Summary)
 	}
 
@@ -39,7 +39,7 @@ func TestComposeDoneItemsNotice(t *testing.T) {
 		return []runnerNotifyRequest{doneItemRequest(3, "c1", long), doneItemRequest(1, "c1", "all green"), doneItemRequest(2, "c1", "")}
 	}
 	many := composeDoneItemsNotice(group())
-	if want := "- #1 Task 1：all green\n- #2 Task 2\n- #3 Task 3\n\n想看哪项的详情，引用这条消息问就行。"; many.Title != "完成 3 项" || many.Summary != want {
+	if want := "- #1 Task 1：all green\n- #2 Task 2\n- #3 Task 3\n\n想看哪项的详情，引用这条消息问就行。"; many.Title != "完成 3 项 #1 #2 #3" || many.Summary != want {
 		t.Errorf("merged = %q %q", many.Title, many.Summary)
 	}
 	if many.ChatID != "c1" || !isDoneItemNotifyRequest(many) || len(many.EventID) > 160 {
@@ -173,7 +173,7 @@ func TestDoneItemsReachTheOwnerAsOneMessage(t *testing.T) {
 	cycle(`{"items":[]}`, both)
 	sent := client.notifies[1:]
 	last := sent[len(sent)-1]
-	if last.Title != "完成 2 项" || last.Summary != "- #1 Task 1：ok\n- #2 Task 2：ok" {
+	if last.Title != "完成 2 项 #1 #2" || last.Summary != "- #1 Task 1：ok\n- #2 Task 2：ok" {
 		t.Fatalf("merged message = %+v", last)
 	}
 	for _, req := range sent {

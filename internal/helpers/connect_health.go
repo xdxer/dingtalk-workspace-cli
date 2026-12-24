@@ -67,6 +67,7 @@ type connectHeartbeat struct {
 	LastReplyUnix int64  `json:"lastReplyUnix,omitempty"`
 	LastError     string `json:"lastError,omitempty"`
 	LastErrorUnix int64  `json:"lastErrorUnix,omitempty"`
+	OrcaNotify    string `json:"orcaNotify,omitempty"`
 	UpdatedUnix   int64  `json:"updatedUnix"`
 }
 

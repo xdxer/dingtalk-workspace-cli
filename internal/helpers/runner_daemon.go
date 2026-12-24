@@ -179,10 +179,10 @@ func startRunnerDaemon(cmd *cobra.Command, binding runnerBinding) error {
 	if err != nil {
 		return err
 	}
-	state := "connecting"
+	state, notify := "connecting", ""
 	for deadline := daemonNow().Add(runnerDaemonReadyTimeout); daemonNow().Before(deadline); helperSleep(500 * time.Millisecond) {
 		if hb, _ := readConnectHeartbeat(dir); hb != nil && hb.ConnectedUnix > 0 {
-			state = "connected"
+			state, notify = "connected", hb.OrcaNotify
 			break
 		}
 	}
@@ -192,7 +192,7 @@ func startRunnerDaemon(cmd *cobra.Command, binding runnerBinding) error {
 		autostart = false
 		fmt.Fprintf(cmd.ErrOrStderr(), "没有设置登录后自动连接：%v。重启电脑后请再执行一次同一条命令。\n", err)
 	}
-	fmt.Fprint(cmd.ErrOrStderr(), runnerDaemonGuide(state, binding))
+	fmt.Fprint(cmd.ErrOrStderr(), runnerDaemonGuide(state, notify, binding))
 	return writeDWSMachineEnvelope(cmd, map[string]any{
 		"bindingId":      binding.BindingID,
 		"deviceId":       binding.DeviceID,
@@ -207,6 +207,7 @@ func startRunnerDaemon(cmd *cobra.Command, binding runnerBinding) error {
 		"pid":            pid,
 		"logPath":        logPath,
 		"autostart":      autostart,
+		"orcaNotify":     notify,
 	})
 }
 
@@ -236,7 +237,7 @@ func rejectFromOwnTask(key string) error {
 	return apperrors.NewValidation("当前任务就跑在这个节点上，在这里重连或停止会中断任务。请主人在自己的终端里执行")
 }
 
-func runnerDaemonGuide(state string, binding runnerBinding) string {
+func runnerDaemonGuide(state, notify string, binding runnerBinding) string {
 	var b strings.Builder
 	if state == "connected" {
 		fmt.Fprintf(&b, "「%s」已在后台连接，可以关掉这个窗口。\n", binding.Name)
@@ -245,6 +246,9 @@ func runnerDaemonGuide(state string, binding runnerBinding) string {
 	}
 	if state == "connected" && binding.Options.OrcaBot != "" {
 		b.WriteString("在小钉单聊里试一句：让我所有 Bots 报道一下\n")
+	}
+	if notify == "off" {
+		b.WriteString("主动通知还没开通：Bot 等你拍板时，暂时不会推到小钉。\n")
 	}
 	b.WriteString("让本机 Agent 会用小钉（交回结果、请你拍板、主动通知）：dws skill setup\n" +
 		"查看状态：dws dev runner status　停止：dws dev runner stop\n")
@@ -392,6 +396,7 @@ type runnerDaemonInfo struct {
 	LastError string `json:"lastError,omitempty"`
 	LogPath   string `json:"logPath"`
 	Autostart bool   `json:"autostart"`
+	Notify    string `json:"orcaNotify,omitempty"`
 	key       string
 }
 
@@ -421,7 +426,7 @@ func listRunnerDaemons() ([]runnerDaemonInfo, error) {
 			info.UptimeSec = daemonNow().Unix() - st.StartUnix
 			info.State = "reconnecting"
 			if deriveConnectHealth(hb, true, daemonNow()).State == healthHealthy {
-				info.State = "connected"
+				info.State, info.Notify = "connected", hb.OrcaNotify
 			}
 			if hb != nil && info.State != "connected" {
 				info.LastError = hb.LastError
