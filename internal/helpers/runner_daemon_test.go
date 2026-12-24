@@ -425,6 +425,7 @@ func TestRunnerStopTellsSameNamesApart(t *testing.T) {
 func TestRunnerDaemonKeepsChoicesButNoSecrets(t *testing.T) {
 	t.Setenv(orcaBotsLocalEnableEnv, "0")
 	t.Setenv("DWS_AGENT_MODEL", "opus")
+	t.Setenv("DWS_AGENT_CMD", "")
 	env := runnerDaemonEnv("lr-1", runnerBinding{BindingID: "lr-1"})
 	for _, want := range [][2]string{{orcaBotsLocalEnableEnv, "0"}, {"DWS_AGENT_MODEL", "opus"}, {"DWS_CONNECT_DAEMON_NOTIFY_STAFF_ID", ""}} {
 		if !slices.Contains(env, want) {
