@@ -63,7 +63,7 @@ func newOrcaMailFixture(t *testing.T) *orcaMailFixture {
 	dir := t.TempDir()
 	t.Setenv(orcaBotsLocalEnableEnv, "")
 	testseam.Swap(t, &runnerConfigDir, func() string { return dir })
-	x := &orcaMailFixture{t: t, now: time.Now(), client: &stubRunnerBridgeClient{orcaBotsEnabled: true, proactiveNotifyEnabled: true}}
+	x := &orcaMailFixture{t: t, now: time.Date(2026, 12, 25, 1, 5, 0, 0, time.UTC), client: &stubRunnerBridgeClient{orcaBotsEnabled: true, proactiveNotifyEnabled: true}}
 	testseam.Swap(t, &runnerNow, func() time.Time { return x.now })
 	x.restart()
 	return x
@@ -526,6 +526,24 @@ func TestCrossPlatformCoverageOrcaMailRetryAndDrop(t *testing.T) {
 	}
 }
 
+// After a day the server would take a repeat for new, so it is given up.
+func TestCrossPlatformCoverageOrcaMailGivesUpAfterADay(t *testing.T) {
+	x := newOrcaMailFixture(t)
+	x.open()
+	x.now = x.now.Add(orcaMailMaxAge)
+	x.client.notifyFn = func(req runnerNotifyRequest) (runnerNotifyData, error) {
+		if req.EventID == "mail:m1" {
+			return runnerNotifyData{}, errors.New("offline")
+		}
+		return runnerNotifyData{}, nil
+	}
+	inbox := orcaOK(orcaTestInboxA, orcaTestInbox(orcaTestReply(2, "第二封"), orcaTestReply(1, "第一封")))
+	wantOrcaMail(t, x.collect(inbox, orcaOK("bot list", orcaTestRoster)), "整理周报：第一封", "整理周报：第二封")
+	if x.w.orcaMailState().Sequence != 2 {
+		t.Fatalf("state = %+v", x.w.orcaMailState())
+	}
+}
+
 func TestCrossPlatformCoverageOrcaMailReadsBackFarEnough(t *testing.T) {
 	x := newOrcaMailFixture(t)
 	x.open()
@@ -735,5 +753,22 @@ func TestCrossPlatformCoverageOrcaMailLoop(t *testing.T) {
 	x.w.wg.Wait()
 	if len(x.client.notifies) != 1 {
 		t.Fatalf("notifies = %+v", x.client.notifies)
+	}
+}
+
+// Orca is asked often only while an answer is likely.
+func TestCrossPlatformCoverageOrcaMailLooksOftenWhenExpected(t *testing.T) {
+	x := newOrcaMailFixture(t)
+	x.open()
+	if x.w.expectsOrcaMail() {
+		t.Fatal("nothing was sent yet")
+	}
+	x.collect(orcaOK(orcaTestInboxA, orcaTestInbox(orcaTestReply(1, "收到，在查"))), orcaOK("bot list", orcaTestRoster))
+	if !x.w.expectsOrcaMail() {
+		t.Fatal("a Bot that wrote may write again soon")
+	}
+	x.now = x.now.Add(orcaMailExpectWindow)
+	if x.w.expectsOrcaMail() {
+		t.Fatal("the window must end")
 	}
 }

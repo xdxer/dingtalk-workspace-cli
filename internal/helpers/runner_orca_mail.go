@@ -43,6 +43,9 @@ const (
 var (
 	orcaMailDeliverTimeout = 8 * time.Second
 	orcaMailPollInterval   = 5 * time.Second
+	orcaMailQuietInterval  = 30 * time.Second // each read starts an Orca process
+	orcaMailExpectWindow   = 10 * time.Minute
+	orcaMailMaxAge         = 24 * time.Hour // the server recognizes a repeat this long
 	orcaMailCoverWindow    = 2 * time.Minute
 	orcaMailRunPattern     = regexp.MustCompile(`^run_[A-Za-z0-9_-]+$`)
 )
@@ -56,11 +59,12 @@ type orcaMailState struct {
 }
 
 type orcaMail struct {
-	mu      sync.Mutex
-	state   *orcaMailState    // nil until read from disk
-	bound   string            // the terminal known to hold the Run
-	sent    map[string]string // message ID → Bot session that took it
-	replied map[string]int64  // chat → when its Bot last wrote to the owner
+	mu       sync.Mutex
+	state    *orcaMailState    // nil until read from disk
+	bound    string            // the terminal known to hold the Run
+	sent     map[string]string // message ID → Bot session that took it
+	replied  map[string]int64  // chat → when its Bot last wrote to the owner
+	expected time.Time         // until then an answer is likely, so look often
 }
 
 func (w *runnerWorker) orcaMailStatePath() string {
@@ -98,6 +102,18 @@ func (w *runnerWorker) bindOrcaMail(terminal string) {
 	w.mail.mu.Lock()
 	defer w.mail.mu.Unlock()
 	w.mail.bound = terminal
+}
+
+func (w *runnerWorker) expectOrcaMail() {
+	w.mail.mu.Lock()
+	defer w.mail.mu.Unlock()
+	w.mail.expected = runnerNow().Add(orcaMailExpectWindow)
+}
+
+func (w *runnerWorker) expectsOrcaMail() bool {
+	w.mail.mu.Lock()
+	defer w.mail.mu.Unlock()
+	return runnerNow().Before(w.mail.expected)
 }
 
 // openOrcaMailbox returns the terminal that mail is sent from and the Run that
@@ -189,6 +205,7 @@ func (w *runnerWorker) deliverBotMail(ctx context.Context, f *orcaForwarder, key
 	if errors.Is(err, errOrcaSessionMissing) {
 		return "", "", &orcaTurnError{Code: orcaCodeBotChatClosed, Detail: "原 Orca Bot 会话已关闭或不存在，本轮未发送"}
 	}
+	// The mail is on our Run, or on the Run that the Bot's own chat coordinates.
 	misrouted := receipt.runID != runID && receipt.to != "run:"+receipt.runID
 	if err == nil && (misrouted || chat != "" && receipt.session != "" && receipt.session != chat) {
 		err = &orcaTurnError{Code: orcaCodeResultUnknown, Submitted: true, Detail: "Orca Bot 投递回执不一致，本轮结果待确认"}
@@ -203,6 +220,7 @@ func (w *runnerWorker) deliverBotMail(ctx context.Context, f *orcaForwarder, key
 	} else if chat == "" && !route.NewSession {
 		chat, _ = f.resolveBotHomeChatID(ctx, route.BotID)
 	}
+	w.expectOrcaMail()
 	// The mail is out. Without a session the owner only cannot quote this one.
 	sessionID, err := w.registerProactiveBotChatSession(route.BotID, chat)
 	if err != nil {
@@ -224,12 +242,16 @@ func (w *runnerWorker) startOrcaMailLoop(ctx context.Context, f *orcaForwarder) 
 		ticker := time.NewTicker(orcaMailPollInterval)
 		defer ticker.Stop()
 		var retry orcaMailRetry
+		var read time.Time
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				w.forwardOrcaMail(ctx, f, &retry)
+				if w.expectsOrcaMail() || runnerNow().Sub(read) >= orcaMailQuietInterval {
+					read = runnerNow()
+					w.forwardOrcaMail(ctx, f, &retry)
+				}
 			}
 		}
 	}()
@@ -248,7 +270,8 @@ func (w *runnerWorker) forwardOrcaMail(ctx context.Context, f *orcaForwarder, re
 		return
 	}
 	for _, row := range f.readOrcaMailAfter(ctx, state.RunID, state.Sequence) {
-		if err := w.forwardOrcaMailRow(ctx, f, row, retry.attempts); err != nil {
+		err := w.forwardOrcaMailRow(ctx, f, row, retry.attempts)
+		if err != nil && runnerNow().Sub(row.createdAt()) < orcaMailMaxAge {
 			if ctx.Err() == nil && w.notifiesOwner() {
 				retry.attempts++
 				retry.atMs = runnerNow().Add(orcaNotifyRetryDelay(retry.attempts)).UnixMilli()
@@ -257,12 +280,21 @@ func (w *runnerWorker) forwardOrcaMail(ctx context.Context, f *orcaForwarder, re
 			return
 		}
 		*retry = orcaMailRetry{}
+		w.expectOrcaMail() // a Bot often says "on it" first
 		w.updateOrcaMailState(func(s *orcaMailState) {
 			if s.RunID == state.RunID {
 				s.Sequence = row.Sequence
 			}
 		})
 	}
+}
+
+func (row orcaBotInboxRow) createdAt() time.Time {
+	created, err := time.Parse(time.RFC3339, row.Created)
+	if err != nil {
+		return runnerNow()
+	}
+	return created
 }
 
 // readOrcaMailAfter returns the newer mail, oldest first. All Orca mailboxes
@@ -350,10 +382,7 @@ func (w *runnerWorker) orcaMailNotification(ctx context.Context, f *orcaForwarde
 		BindingID: w.binding.BindingID, EventID: "mail:" + row.ID, Kind: runnerNotifyKindBotReport,
 		BotID: bot.ID, BotName: bot.Name,
 		Title: sanitizeOrcaBotText(strings.TrimPrefix(row.Subject, "Re: "), orcaNotifyTitleMaxRunes), Summary: text,
-		OccurredAtMs: runnerNow().UnixMilli(), MetaJSON: string(meta),
-	}
-	if created, err := time.Parse(time.RFC3339, row.Created); err == nil {
-		req.OccurredAtMs = created.UnixMilli()
+		OccurredAtMs: row.createdAt().UnixMilli(), MetaJSON: string(meta),
 	}
 	if bot.ID == "" || chat == "" {
 		return req, isReply, nil
