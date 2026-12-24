@@ -36,6 +36,7 @@ func runnerDaemonTestDirs(t *testing.T) (string, string) {
 	root, agents := t.TempDir(), filepath.Join(t.TempDir(), "LaunchAgents")
 	testseam.Swap(t, &runnerConfigDir, func() string { return root })
 	testseam.Swap(t, &runnerDaemonAutostartDir, func() string { return agents })
+	testseam.Swap(t, &runnerLaunchctl, func(...string) error { return nil })
 	useRunnerDaemonDir()
 	return root, agents
 }
@@ -283,5 +284,41 @@ func TestStopRunnerDaemonEndsOrphanWorker(t *testing.T) {
 	}
 	if alive[202] {
 		t.Fatal("the worker of a killed supervisor must not keep taking tasks")
+	}
+}
+
+func TestRunnerSupervisorCheckKeepsOneSupervisor(t *testing.T) {
+	root, _ := runnerDaemonTestDirs(t)
+	dir := seedRunnerDaemon(t, "lr-1", "Mac", 101, connectHeartbeat{Pid: 202})
+	t.Setenv("DWS_CONNECT_DAEMON_DIR", filepath.Join(root, "runner-daemon"))
+	t.Setenv("DWS_CONNECT_DAEMON_DIRKEY", "lr-1")
+	t.Setenv("DWS_CONNECT_DAEMON_ALWAYSON", "true")
+	t.Setenv(daemonPersistentEnv, "true")
+	alive := map[int]bool{101: true, 202: true}
+	daemonProcessAlive = func(pid int) bool { return alive[pid] }
+	testseam.Swap(t, &runnerDaemonCommandLine, func(pid int) (string, error) {
+		if pid == 101 {
+			return "dws dev runner connect --daemon-supervise", nil
+		}
+		return "dws dev runner connect --daemon-worker", nil
+	})
+	daemonSignalProcess = func(p *os.Process, _ os.Signal) error { alive[p.Pid] = false; return nil }
+	helperSleep = func(time.Duration) {}
+	daemonSignalContext = func() (context.Context, context.CancelFunc) { return context.WithCancel(t.Context()) }
+	runs := 0
+	daemonCommand = func(string, ...string) *exec.Cmd { runs++; return exec.Command("true") }
+
+	if err := superviseRunner(daemonTestCommand()); err != nil || runs != 0 || !alive[202] {
+		t.Fatalf("a check must leave a running daemon alone: err=%v runs=%d", err, runs)
+	}
+	alive[101] = false
+	if err := superviseRunner(daemonTestCommand()); err != nil || runs != 1 {
+		t.Fatalf("a check must replace a killed supervisor: err=%v runs=%d", err, runs)
+	}
+	if alive[202] {
+		t.Fatal("the old worker must end before a new one starts")
+	}
+	if st, _ := readDaemonState(dir); st == nil || st.Pid != os.Getpid() {
+		t.Fatalf("state = %+v", st)
 	}
 }

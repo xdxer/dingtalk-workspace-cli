@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -33,13 +34,15 @@ import (
 )
 
 // A background LocalRunner is the foreground runner under the supervisor in
-// connect_daemon.go. It keeps retrying while the network or Orca is away, and on
-// macOS it comes back after the next login. Only `runner stop`, or the owner
-// revoking the node, ends it.
+// connect_daemon.go. It keeps retrying while the network or Orca is away. On
+// macOS launchd also starts it at login and checks every few minutes, so a
+// killed supervisor comes back. Only `runner stop`, or the owner revoking the
+// node, ends it.
 
 const (
 	runnerDaemonReadyTimeout = 45 * time.Second
 	runnerAutostartPrefix    = "com.dingtalk.dws.runner."
+	runnerAutostartCheckSecs = 300
 )
 
 var (
@@ -49,6 +52,11 @@ var (
 			return ""
 		}
 		return filepath.Join(home, "Library", "LaunchAgents")
+	}
+	runnerLaunchctl = func(args ...string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, "launchctl", args...).Run()
 	}
 	// runnerDaemonCommandLine guards against a pid reused after a reboot.
 	runnerDaemonCommandLine = func(pid int) (string, error) {
@@ -71,6 +79,21 @@ func runnerSupervisorRunning(st *daemonState) bool {
 	}
 	command, err := runnerDaemonCommandLine(st.Pid)
 	return err != nil || strings.Contains(command, "--"+daemonSuperviseFlag)
+}
+
+// superviseRunner is what both `--daemon` and launchd start. Only one supervisor
+// per binding stays; a check that finds it running exits.
+func superviseRunner(cmd *cobra.Command) error {
+	useRunnerDaemonDir()
+	dir, err := connectDaemonDir(strings.TrimSpace(os.Getenv("DWS_CONNECT_DAEMON_DIRKEY")))
+	if err != nil {
+		return apperrors.NewInternal("resolve runner daemon dir: " + err.Error())
+	}
+	if st, _ := readDaemonState(dir); runnerSupervisorRunning(st) && st.Pid != os.Getpid() {
+		return nil
+	}
+	stopOrphanRunnerWorker(dir)
+	return runSupervisor(cmd)
 }
 
 // stopOrphanRunnerWorker ends a worker whose supervisor was killed.
@@ -126,18 +149,18 @@ func startRunnerDaemon(cmd *cobra.Command, binding runnerBinding) error {
 	if err != nil {
 		return err
 	}
-	autostart := true
-	if err := writeRunnerAutostart(key, exe, args, settings, binding.Options.WorkDir, logPath); err != nil {
-		autostart = false
-		fmt.Fprintf(cmd.ErrOrStderr(), "没有设置登录后自动连接：%v。重启电脑后请再执行一次同一条命令。\n", err)
-	}
-
 	state := "connecting"
 	for deadline := daemonNow().Add(runnerDaemonReadyTimeout); daemonNow().Before(deadline); helperSleep(500 * time.Millisecond) {
 		if hb, _ := readConnectHeartbeat(dir); hb != nil && hb.ConnectedUnix > 0 {
 			state = "connected"
 			break
 		}
+	}
+	// Only now, so that the first check finds the supervisor above.
+	autostart := true
+	if err := writeRunnerAutostart(key, exe, args, settings, binding.Options.WorkDir, logPath); err != nil {
+		autostart = false
+		fmt.Fprintf(cmd.ErrOrStderr(), "没有设置登录后自动连接：%v。重启电脑后请再执行一次同一条命令。\n", err)
 	}
 	fmt.Fprint(cmd.ErrOrStderr(), runnerDaemonGuide(state, binding))
 	return writeDWSMachineEnvelope(cmd, map[string]any{
@@ -399,13 +422,19 @@ func removeRunnerAutostart(key string) error {
 	if path == "" {
 		return nil
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
+	_ = runnerLaunchctl("bootout", runnerLaunchDomain()+"/"+runnerAutostartPrefix+key)
 	return nil
 }
 
-// writeRunnerAutostart makes launchd start the supervisor at the next login. It
+func runnerLaunchDomain() string { return fmt.Sprintf("gui/%d", os.Getuid()) }
+
+// writeRunnerAutostart makes launchd start the supervisor when it is missing. It
 // stores PATH and the runner's own settings, never the rest of the environment,
 // which may hold credentials.
 func writeRunnerAutostart(key, exe string, args []string, settings [][2]string, workDir, logPath string) error {
@@ -420,7 +449,12 @@ func writeRunnerAutostart(key, exe string, args []string, settings [][2]string, 
 	if v := os.Getenv("DWS_CONFIG_DIR"); v != "" {
 		env = append(env, [2]string{"DWS_CONFIG_DIR", v})
 	}
-	return os.WriteFile(path, []byte(runnerAutostartPlist(runnerAutostartPrefix+key, exe, args, env, workDir, logPath)), config.FilePerm)
+	if err := os.WriteFile(path, []byte(runnerAutostartPlist(runnerAutostartPrefix+key, exe, args, env, workDir, logPath)), config.FilePerm); err != nil {
+		return err
+	}
+	// Without this the check starts at the next login, which is still useful.
+	_ = runnerLaunchctl("bootstrap", runnerLaunchDomain(), path)
+	return nil
 }
 
 func runnerAutostartPlist(label, exe string, args []string, env [][2]string, workDir, logPath string) string {
@@ -442,7 +476,7 @@ func runnerAutostartPlist(label, exe string, args []string, env [][2]string, wor
 	for _, kv := range env {
 		pair(kv[0], kv[1])
 	}
-	b.WriteString("</dict>\n<key>RunAtLoad</key><true/>\n")
+	fmt.Fprintf(&b, "</dict>\n<key>RunAtLoad</key><true/>\n<key>StartInterval</key><integer>%d</integer>\n", runnerAutostartCheckSecs)
 	if workDir != "" {
 		pair("WorkingDirectory", workDir)
 	}

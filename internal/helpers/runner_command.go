@@ -160,7 +160,7 @@ func newRunnerConnectCommand() *cobra.Command {
 		Validate:      validateRunnerConnect,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if commandBoolFlag(cmd, daemonSuperviseFlag) {
-				return runSupervisor(cmd)
+				return superviseRunner(cmd)
 			}
 			return withRunnerProfile(runRunnerConnect)(cmd, args)
 		},
