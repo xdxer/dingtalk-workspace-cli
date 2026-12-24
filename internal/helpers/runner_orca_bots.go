@@ -595,13 +595,7 @@ func (f *orcaForwarder) forwardRunnerBot(
 		pinnedExisting = true
 	}
 
-	subject := sanitizeOrcaBotText(sessionTitle, runnerOrcaBotSubjectMax)
-	// Strip leading '-' so Orca's CLI parser cannot misread --subject's value as a flag (e.g. "--help" / "--json").
-	subject = strings.TrimSpace(strings.TrimLeft(subject, "-"))
-	if subject == "" {
-		subject = "小钉任务"
-	}
-
+	subject := runnerBotSubject(sessionTitle)
 	requestID, admittedChat, err := f.sendRunnerBot(ctx, terminal, botID, chat, subject, text)
 	if explicitResume && errors.Is(err, errOrcaSessionMissing) {
 		// Never silently open a brand-new chat and lose context; try lossless reopen first.
@@ -642,6 +636,16 @@ func (f *orcaForwarder) forwardRunnerBot(
 	return reply, actualChat, nil
 }
 
+func runnerBotSubject(sessionTitle string) string {
+	subject := sanitizeOrcaBotText(sessionTitle, runnerOrcaBotSubjectMax)
+	// Strip leading '-' so Orca's CLI parser cannot misread --subject's value as a flag (e.g. "--help" / "--json").
+	subject = strings.TrimSpace(strings.TrimLeft(subject, "-"))
+	if subject == "" {
+		subject = "小钉任务"
+	}
+	return subject
+}
+
 func (f *orcaForwarder) reopenBotChat(ctx context.Context, botID, chatID string) bool {
 	callCtx, cancel := context.WithTimeout(ctx, orcaShortCallTimeout)
 	defer cancel()
@@ -672,60 +676,79 @@ func (f *orcaForwarder) sendRunnerBot(ctx context.Context, terminal, botID, chat
 		return f.callWithInput(callCtx, append(append([]string(nil), args...), extra...), strings.NewReader(text))
 	}
 	res := sendOnce()
-	if !res.parsed && res.runErr != nil && isExecNotFound(res.runErr) {
-		return "", "", &orcaTurnError{Code: orcaCodeUnavailable, Detail: "找不到 Orca CLI，本轮未发送"}
-	}
-	if res.parsed && !res.env.OK {
-		code := res.errorCode()
-		msg := res.errorMessage()
-		if retryID := orcaRetryRequestID(res.env.Error); retryID != "" && orcaSendOutcomeUnknownCodes[code] {
-			replay := sendOnce("--retry-request", retryID)
-			if !replay.parsed || !replay.env.OK {
-				return "", "", &orcaTurnError{Code: orcaCodeResultUnknown, Submitted: true, Detail: "Orca Bot 发送结果未知，回放仍未确认，未自动重发"}
-			}
-			res = replay
-		} else {
-			if code == "bot_chat_not_found" ||
-				(code == "runtime_error" && strings.Contains(msg, " has no chat "+chat+", so pick one that `orca bot chats")) ||
-				strings.HasPrefix(msg, "Agent session "+chat+" has ended: its chat was closed. No message was sent.") ||
-				strings.Contains(msg, "chat was closed") {
-				return "", "", errOrcaSessionMissing
-			}
-			switch code {
-			case "bots_disabled":
-				return "", "", &orcaTurnError{Code: orcaCodeBotsDisabled, Detail: "本机 Orca 尚未开启 Bots，本轮未发送"}
-			case "bot_not_found":
-				return "", "", &orcaTurnError{Code: orcaCodeBotNotFound, Detail: "本机未找到目标 Orca Bot，本轮未发送"}
-			case "bot_paused":
-				return "", "", &orcaTurnError{Code: orcaCodeBotPaused, Detail: "目标 Orca Bot 已暂停，本轮未发送"}
-			case "no_active_sender_terminal", "terminal_handle_stale":
-				return "", "", &orcaTurnError{Code: orcaCodeBotRefused, Detail: "Orca Bot 收件终端不可用，本轮未发送"}
-			}
-			var data struct {
-				EffectsApplied *bool `json:"effectsApplied"`
-			}
-			_ = json.Unmarshal(res.env.Error.Data, &data)
-			if data.EffectsApplied != nil && !*data.EffectsApplied {
-				return "", "", &orcaTurnError{Code: orcaCodeBotRefused, Detail: "Orca Bot 拒绝了本轮消息，未发送"}
-			}
-			return "", "", &orcaTurnError{Code: orcaCodeResultUnknown, Submitted: true, Detail: "Orca Bot 发送结果未知，未自动重发"}
+	if retryID := orcaRetryRequestID(res.env.Error); retryID != "" && orcaSendOutcomeUnknownCodes[res.errorCode()] {
+		res = sendOnce("--retry-request", retryID)
+		if !res.parsed || !res.env.OK {
+			return "", "", &orcaTurnError{Code: orcaCodeResultUnknown, Submitted: true, Detail: "Orca Bot 发送结果未知，回放仍未确认，未自动重发"}
 		}
 	}
-	var receipt struct {
+	receipt, err := readBotSendReceipt(res, chat)
+	return receipt.messageID, receipt.session, err
+}
+
+type orcaBotSendReceipt struct {
+	messageID string
+	to        string
+	runID     string
+	session   string // the chat that took the message, when Orca names it
+}
+
+// readBotSendReceipt tells apart a message that Orca took, one that it surely
+// did not take, and one that it may have taken.
+func readBotSendReceipt(res orcaCallResult, chat string) (orcaBotSendReceipt, error) {
+	if !res.parsed && res.runErr != nil && isExecNotFound(res.runErr) {
+		return orcaBotSendReceipt{}, &orcaTurnError{Code: orcaCodeUnavailable, Detail: "找不到 Orca CLI，本轮未发送"}
+	}
+	if res.parsed && !res.env.OK {
+		return orcaBotSendReceipt{}, botSendRefusal(res, chat)
+	}
+	var out struct {
 		Message struct {
-			ID string `json:"id"`
-			To string `json:"to_handle"`
+			ID    string `json:"id"`
+			To    string `json:"to_handle"`
+			RunID string `json:"run_id"`
 		} `json:"message"`
 	}
-	if res.runErr != nil || !res.parsed || !res.env.OK || json.Unmarshal(res.env.Result, &receipt) != nil ||
-		strings.TrimSpace(receipt.Message.ID) == "" {
-		return "", "", &orcaTurnError{Code: orcaCodeResultUnknown, Submitted: true, Detail: "Orca Bot 发送结果未知，未自动重发"}
+	if res.runErr != nil || !res.parsed || json.Unmarshal(res.env.Result, &out) != nil || strings.TrimSpace(out.Message.ID) == "" {
+		return orcaBotSendReceipt{}, &orcaTurnError{Code: orcaCodeResultUnknown, Submitted: true, Detail: "Orca Bot 发送结果未知，未自动重发"}
 	}
-	session := ""
-	if rawSession, ok := strings.CutPrefix(receipt.Message.To, orcaSessionAddressPrefix); ok {
-		session = normalizeOrcaBotChatID(rawSession)
+	receipt := orcaBotSendReceipt{messageID: strings.TrimSpace(out.Message.ID), to: out.Message.To, runID: out.Message.RunID}
+	if rawSession, ok := strings.CutPrefix(receipt.to, orcaSessionAddressPrefix); ok {
+		receipt.session = normalizeOrcaBotChatID(rawSession)
 	}
-	return strings.TrimSpace(receipt.Message.ID), session, nil
+	return receipt, nil
+}
+
+func botSendRefusal(res orcaCallResult, chat string) error {
+	code, msg := res.errorCode(), res.errorMessage()
+	if code == "bot_chat_not_found" ||
+		(code == "runtime_error" && strings.Contains(msg, " has no chat "+chat+", so pick one that `orca bot chats")) ||
+		strings.HasPrefix(msg, "Agent session "+chat+" has ended: its chat was closed. No message was sent.") ||
+		strings.Contains(msg, "chat was closed") {
+		return errOrcaSessionMissing
+	}
+	switch code {
+	case "bots_disabled":
+		return &orcaTurnError{Code: orcaCodeBotsDisabled, Detail: "本机 Orca 尚未开启 Bots，本轮未发送"}
+	case "bot_not_found":
+		return &orcaTurnError{Code: orcaCodeBotNotFound, Detail: "本机未找到目标 Orca Bot，本轮未发送"}
+	case "bot_paused":
+		return &orcaTurnError{Code: orcaCodeBotPaused, Detail: "目标 Orca Bot 已暂停，本轮未发送"}
+	case "no_active_sender_terminal", "terminal_handle_stale", "run_not_found":
+		return &orcaTurnError{Code: orcaCodeBotRefused, Detail: "Orca Bot 收件终端不可用，本轮未发送"}
+	}
+	var data struct {
+		EffectsApplied *bool `json:"effectsApplied"`
+		RequestSent    *bool `json:"requestSent"`
+	}
+	_ = json.Unmarshal(res.env.Error.Data, &data)
+	switch {
+	case data.EffectsApplied != nil && !*data.EffectsApplied:
+		return &orcaTurnError{Code: orcaCodeBotRefused, Detail: "Orca Bot 拒绝了本轮消息，未发送"}
+	case data.RequestSent != nil && !*data.RequestSent:
+		return &orcaTurnError{Code: orcaCodeUnavailable, Detail: "无法连接本机 Orca，本轮未发送"}
+	}
+	return &orcaTurnError{Code: orcaCodeResultUnknown, Submitted: true, Detail: "Orca Bot 发送结果未知，未自动重发"}
 }
 
 type orcaBotAnswer struct {
@@ -783,14 +806,16 @@ type orcaBotInboxRow struct {
 	Type     string  `json:"type"`
 	ThreadID string  `json:"thread_id"`
 	From     string  `json:"from_handle"`
+	Subject  string  `json:"subject"`
 	Payload  string  `json:"payload"`
 	Body     *string `json:"body"`
+	Created  string  `json:"created_at"`
 }
 
-func (f *orcaForwarder) readBotInbox(ctx context.Context, terminal string) ([]orcaBotInboxRow, bool) {
+func (f *orcaForwarder) readBotInbox(ctx context.Context, terminal string, limit int) ([]orcaBotInboxRow, bool) {
 	callCtx, cancel := context.WithTimeout(ctx, orcaShortCallTimeout)
 	defer cancel()
-	args := []string{"orchestration", "inbox", "--terminal", terminal, "--full", "--limit", strconv.Itoa(orcaBotInboxLimit)}
+	args := []string{"orchestration", "inbox", "--terminal", terminal, "--full", "--limit", strconv.Itoa(limit)}
 	res := f.call(callCtx, args)
 	var inbox struct {
 		Messages []orcaBotInboxRow `json:"messages"`
@@ -802,7 +827,7 @@ func (f *orcaForwarder) readBotInbox(ctx context.Context, terminal string) ([]or
 }
 
 func (f *orcaForwarder) checkBotInboxOnce(ctx context.Context, terminal, requestID, chat string) (orcaBotInboxResult, bool) {
-	rows, ok := f.readBotInbox(ctx, terminal)
+	rows, ok := f.readBotInbox(ctx, terminal, orcaBotInboxLimit)
 	if !ok {
 		return orcaBotInboxResult{}, false
 	}

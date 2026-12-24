@@ -1496,6 +1496,32 @@ func (w *runnerWorker) ensureIssuedLoadedLocked(s runnerSessionMap) {
 	}
 }
 
+// issuedBotChat returns the chat behind a session this node handed out. Any
+// other session is refused rather than guessed at.
+func (w *runnerWorker) issuedBotChat(f *orcaForwarder, s runnerSessionMap, botID, resumeID string) (string, error) {
+	if resumeID == "" {
+		return "", nil
+	}
+	parsedBotID, chatID, valid := parseOrcaBotSessionID(resumeID)
+	if !valid || parsedBotID != botID {
+		return "", &orcaTurnError{Code: orcaCodeBotSessionMismatch, Detail: "会话标识与目标 Orca Bot 不匹配，本轮未发送"}
+	}
+	if s.mu == nil {
+		return "", errRunnerResumeStrictFailed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.ensureIssuedLoadedLocked(s)
+	state := w.issued[resumeID]
+	if state == "" && botID == f.bot {
+		state = w.issued[chatID]
+	}
+	if state == "" || state == "fenced" {
+		return "", errRunnerResumeStrictFailed
+	}
+	return chatID, nil
+}
+
 func (w *runnerWorker) forwardBotTurn(
 	ctx context.Context,
 	key, resumeID string,
@@ -1525,27 +1551,9 @@ func (w *runnerWorker) forwardBotTurn(
 	defer release()
 
 	s := runnerSessions(w.fwd, key)
-	resumeChatID := ""
-	if resumeID != "" {
-		parsedBotID, parsedChatID, validBotSession := parseOrcaBotSessionID(resumeID)
-		if !validBotSession || parsedBotID != route.BotID {
-			return "", "", &orcaTurnError{Code: orcaCodeBotSessionMismatch, Detail: "会话标识与目标 Orca Bot 不匹配，本轮未发送"}
-		}
-		if s.mu != nil {
-			s.mu.Lock()
-			w.ensureIssuedLoadedLocked(s)
-			issuedState := w.issued[resumeID]
-			if issuedState == "" && route.BotID == f.bot {
-				issuedState = w.issued[parsedChatID]
-			}
-			s.mu.Unlock()
-			if issuedState == "" || issuedState == "fenced" {
-				return "", "", errRunnerResumeStrictFailed
-			}
-		} else {
-			return "", "", errRunnerResumeStrictFailed
-		}
-		resumeChatID = parsedChatID
+	resumeChatID, err := w.issuedBotChat(f, s, route.BotID, resumeID)
+	if err != nil {
+		return "", "", err
 	}
 
 	reply, actualChatID, err := f.forwardRunnerBot(ctx, route.BotID, route.SessionTitle, resumeChatID, route.NewSession, prompt, emit)

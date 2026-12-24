@@ -1898,7 +1898,7 @@ func (w *runnerWorker) queueLateAnswers(ctx context.Context, f *orcaForwarder, l
 		}
 		rows, read := inboxes[late.Terminal]
 		if !read {
-			rows, _ = f.readBotInbox(ctx, late.Terminal) // a failed read is retried in the next cycle
+			rows, _ = f.readBotInbox(ctx, late.Terminal, orcaBotInboxLimit) // a failed read is retried in the next cycle
 			inboxes[late.Terminal] = rows
 		}
 		found := matchBotInbox(rows, id, late.Chat, late.Delivered)

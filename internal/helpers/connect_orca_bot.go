@@ -80,9 +80,23 @@ func (f *orcaForwarder) botMailbox(ctx context.Context) (string, error) {
 	// handle for both send and inbox even if another turn later replaces it.
 	f.launchMu.Lock()
 	defer f.launchMu.Unlock()
-	if handle := f.mailboxHandles.id(f.mailboxTitle); orcaTerminalPattern.MatchString(handle) &&
-		f.showBotTerminal(ctx, handle, true) {
-		return handle, nil
+	known := f.mailboxHandles.id(f.mailboxTitle)
+	handle, err := f.mailboxTerminal(ctx, f.mailboxTitle, known)
+	if handle != "" && handle != known {
+		f.mailboxHandles.set(f.mailboxTitle, handle)
+	}
+	if err != nil {
+		return "", err
+	}
+	return handle, nil
+}
+
+// mailboxTerminal returns the plain shell terminal with this title, and creates
+// it when it is gone. Callers must keep a handle that comes with an error: its
+// shell is still starting, and forgetting it would create a second mailbox.
+func (f *orcaForwarder) mailboxTerminal(ctx context.Context, title, known string) (string, error) {
+	if orcaTerminalPattern.MatchString(known) && f.showBotTerminal(ctx, known, true) {
+		return known, nil
 	}
 
 	unavailable := &orcaTurnError{Code: orcaCodeBotRefused, Detail: "无法准备 Orca Bot 收件终端，请检查本机 Orca 和工作区"}
@@ -92,15 +106,15 @@ func (f *orcaForwarder) botMailbox(ctx context.Context) (string, error) {
 		Truncated bool              `json:"truncated"`
 	}
 	if list.runErr != nil || !list.env.OK || json.Unmarshal(list.env.Result, &listed) != nil || listed.Terminals == nil {
+		unavailable.Code = f.unavailableOr(list, unavailable.Code)
 		return "", unavailable
 	}
 	for _, terminal := range listed.Terminals {
-		if (terminal.Title == f.mailboxTitle || terminal.PaneTitle == f.mailboxTitle) &&
+		if (terminal.Title == title || terminal.PaneTitle == title) &&
 			terminal.Connected && orcaTerminalPattern.MatchString(terminal.Handle) {
 			if !f.showBotTerminal(ctx, terminal.Handle, true) {
 				return "", unavailable
 			}
-			f.mailboxHandles.set(f.mailboxTitle, terminal.Handle)
 			return terminal.Handle, nil
 		}
 	}
@@ -114,7 +128,7 @@ func (f *orcaForwarder) botMailbox(ctx context.Context) (string, error) {
 	if f.workDir != "" {
 		triedPreferred = "path:" + f.workDir
 		var retryable bool
-		handle, retryable = f.createBotMailboxOnWorktree(ctx, triedPreferred)
+		handle, retryable = f.createBotMailboxOnWorktree(ctx, title, triedPreferred)
 		if handle == "" && !retryable {
 			return "", unavailable
 		}
@@ -129,7 +143,7 @@ func (f *orcaForwarder) botMailbox(ctx context.Context) (string, error) {
 		}
 		for _, worktree := range candidates {
 			var retryable bool
-			handle, retryable = f.createBotMailboxOnWorktree(ctx, worktree)
+			handle, retryable = f.createBotMailboxOnWorktree(ctx, title, worktree)
 			if handle != "" || !retryable {
 				break
 			}
@@ -138,18 +152,15 @@ func (f *orcaForwarder) botMailbox(ctx context.Context) (string, error) {
 			return "", unavailable
 		}
 	}
-	// Persist the receipt even if the shell is still starting. The next turn
-	// can verify it without creating a second mailbox.
-	f.mailboxHandles.set(f.mailboxTitle, handle)
 	if !f.showBotTerminal(ctx, handle, true) {
-		return "", unavailable
+		return handle, unavailable
 	}
 	return handle, nil
 }
 
-func (f *orcaForwarder) createBotMailboxOnWorktree(ctx context.Context, worktree string) (string, bool) {
+func (f *orcaForwarder) createBotMailboxOnWorktree(ctx context.Context, title, worktree string) (string, bool) {
 	// Omitting --command starts Orca's default shell without an agent.
-	created := f.botTerminalCall(ctx, "terminal", "create", "--worktree", worktree, "--title", f.mailboxTitle)
+	created := f.botTerminalCall(ctx, "terminal", "create", "--worktree", worktree, "--title", title)
 	var out struct {
 		Terminal orcaBotTerminal `json:"terminal"`
 	}
