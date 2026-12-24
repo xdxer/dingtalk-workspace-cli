@@ -90,6 +90,9 @@ func newDevRunnerCommand() *cobra.Command {
 	return root
 }
 
+// Several Orca Bots can work at once. Turns that wait for one Bot still queue.
+const runnerOrcaMaxConcurrency = 8
+
 const runnerConnectSchema = `{"type":"object","properties":{"organization":{"type":"string","description":"当前登录企业"},"bindingId":{"type":"string","description":"Runner 绑定 ID"},"deviceId":{"type":"string","description":"本机稳定设备标识"},"name":{"type":"string","description":"Runner 展示名称"},"target":{"type":"string","description":"云端编排宿主"},"channel":{"type":"string","description":"本地 Agent 渠道"},"workspaceName":{"type":"string","description":"脱敏工作区目录名（仅 basename）"},"tags":{"description":"节点路由标签","type":["array","null"],"items":{"type":"string"}},"maxConcurrency":{"type":"integer","description":"节点最大并发数"},"location":{"type":"string","description":"节点位置标识"},"status":{"type":"string","description":"运行结果状态"},"pid":{"type":"integer","description":"后台进程号，仅 --daemon"},"logPath":{"type":"string","description":"后台日志路径，仅 --daemon"},"autostart":{"type":"boolean","description":"登录后是否自动恢复，仅 --daemon"},"orcaNotify":{"type":"string","description":"Orca 主动通知 on 或 off，仅 --daemon"}}}`
 const runnerStatusSchema = `{"type":"object","properties":{"items":{"description":"本机后台 Runner","type":"array","items":{"type":"object","description":"一个后台 Runner","properties":{"name":{"type":"string","description":"Runner 展示名称"},"bindingId":{"type":"string","description":"Runner 绑定 ID"},"state":{"type":"string","description":"connected 已连接，reconnecting 正在重连，stopped 未运行"},"pid":{"type":"integer","description":"后台进程号"},"uptimeSec":{"type":"integer","description":"后台已运行秒数"},"lastError":{"type":"string","description":"最近一次失败的错误码"},"logPath":{"type":"string","description":"日志路径"},"autostart":{"type":"boolean","description":"登录后是否自动恢复"},"orcaNotify":{"type":"string","description":"Orca 主动通知 on 或 off"}}}}}}`
 const runnerStopSchema = `{"type":"object","properties":{"status":{"type":"string","description":"停止结果"},"name":{"type":"string","description":"Runner 展示名称"},"bindingId":{"type":"string","description":"Runner 绑定 ID"}}}`
@@ -180,7 +183,7 @@ func newRunnerConnectCommand() *cobra.Command {
 			{Name: "device-id", Usage: "稳定设备 ID；省略时复用 DWS 配置目录持久化的本机 UUID", Trim: true},
 			{Name: "binding-id", Usage: "原样使用指定 ID，不可跨账号或企业复用。省略时按企业、账号、设备、名称和渠道稳定推导，兼容本企业旧绑定", Trim: true},
 			{Name: "location", Usage: "可选设备位置标识（如 office-mac）", Trim: true},
-			{Name: "max-concurrency", Kind: LeafInt, Default: "1", Usage: "单 Runner 最大并发执行任务数（>=1）"},
+			{Name: "max-concurrency", Kind: LeafInt, Default: "1", Usage: "单 Runner 最大并发执行任务数（>=1），orca 渠道不填时为 8"},
 			{Name: "channel", Default: "auto", Enum: channels, Usage: "本地 Agent 渠道（默认 auto 自动识别）", Trim: true},
 			{Name: "orca-bot", Usage: "仅 orca 渠道。指定默认主 Orca Bot（名称或 ID，也可通过 DWS_ORCA_BOT 指定），默认复用其 Home 会话与默认模型，同时保留本机多 Bot 发现与按需调度。未指定 Bot 时使用普通 Orca Chat", Trim: true},
 			{Name: "orca-agent", Usage: "仅 orca 渠道。默认走普通 Orca Chat（传 orca agent installed 中的 Agent ID，或设置 DWS_ORCA_AGENT），不可与 --orca-bot 同时指定。工作目录须已在本机 Orca 打开，审批由 Orca 管理", Trim: true},
@@ -556,6 +559,16 @@ func rejectRunnerWriteMock(cmd *cobra.Command) error {
 	return nil
 }
 
+// runnerMaxConcurrency also runs in the background worker, which replays the
+// flags as they were typed, so a changed default reaches existing runners.
+func runnerMaxConcurrency(cmd *cobra.Command, channel string) int {
+	if channel == "orca" && !cmd.Flags().Changed("max-concurrency") {
+		return runnerOrcaMaxConcurrency
+	}
+	maxConc, _ := cmd.Flags().GetInt("max-concurrency")
+	return max(maxConc, 1)
+}
+
 func runRunnerConnect(cmd *cobra.Command, owner *runnerIdentity) (err error) {
 	daemonWorker, connecting, reason := commandBoolFlag(cmd, daemonWorkerFlag), false, ""
 	defer func() {
@@ -587,10 +600,7 @@ func runRunnerConnect(cmd *cobra.Command, owner *runnerIdentity) (err error) {
 		}
 	}
 	tags := splitCommaList(devAppStringFlag(cmd, "tags"))
-	maxConc, _ := cmd.Flags().GetInt("max-concurrency")
-	if maxConc <= 0 {
-		maxConc = 1
-	}
+	maxConc := runnerMaxConcurrency(cmd, channel)
 	location := devAppStringFlag(cmd, "location")
 
 	if commandDryRun(cmd) {
