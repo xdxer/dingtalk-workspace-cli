@@ -171,7 +171,6 @@ var (
 				if _, err := f.resolveBotHomeChatID(ctx, f.bot); err != nil {
 					return nil, err
 				}
-				f.prepareRunnerBotStorage(sessionPath, scope)
 				break
 			}
 			f.agent, err = f.defaultAgent(ctx)
@@ -184,7 +183,6 @@ var (
 				sessionPath = orcaSessionStorePath("runner-" + runnerScopeHash(scope+f.agent))
 				f.sessions = newOpencodeSessions(sessionPath)
 			}
-			f.prepareRunnerBotStorage(sessionPath, scope)
 		case *codexAppServerForwarder:
 			f.developerInstructions = runnerCodexDeveloperInstructions
 			f.initialPermissionMode = opts.CodexInitialPermissionMode
@@ -219,6 +217,7 @@ var (
 	runnerEventPollInterval     = runnerDefaultEventPoll
 	runnerProgressMinInterval   = 500 * time.Millisecond
 	runnerReadyWaitTimeout      = runnerReadyTimeout
+	runnerLockRetryDelay        = 2 * time.Second
 	runnerDefaultHeartbeatEvery = runnerDefaultHeartbeat
 	runnerStartMaxAttempts      = 3
 	runnerStartRetryBackoff     = 300 * time.Millisecond
@@ -244,20 +243,25 @@ type runnerWorker struct {
 	botsUnsupported            atomic.Bool // sticky for this worker if any required gateway field is rejected
 	proactiveNotifyEnabled     atomic.Bool
 	proactiveNotifyUnsupported atomic.Bool // sticky if gateway lacks local_runner_notify tool
+	notifyStatePrinted         atomic.Bool
+	notifyScanIncomplete       bool // only the notify loop uses it
+	hbTicker                   *time.Ticker
+	hbEvery                    time.Duration
 	botsMu                     sync.RWMutex
 	botsPayload                string
 	botsContentKey             string
 	botsScanTrigger            chan struct{}
 	proactiveNotifyTrigger     chan struct{}
-	notifyAutoCache            orcaNotifyAutomationCache
 	sem                        chan struct{}
 	wakeups                    chan runnerWakeup
+	running                    sync.Map // assignment ID, while its task runs
 	botsRefresh                chan struct{}
 	fatal                      chan error
 	replaying                  atomic.Bool
 	turns                      runnerKeyLocks
 	delivering                 runnerKeyLocks
 	issued                     map[string]string // protected by the forwarder session mutex
+	asks                       orcaAsks
 	deliveryCtx                context.Context
 	wg                         sync.WaitGroup
 }
@@ -301,6 +305,8 @@ func (w *runnerWorker) logError(stage, taskID, code string, err error) {
 		detail += fmt.Sprintf(" exit=%d", exit.ExitCode())
 	case errors.Is(err, context.DeadlineExceeded):
 		detail += " timeout=true"
+	case isLoginLockBusy(err):
+		detail += " reason=login_lock_busy"
 	}
 	fmt.Fprintf(os.Stderr, "[runner] %s level=error stage=%s channel=%s code=%s%s\n",
 		time.Now().UTC().Format(time.RFC3339), stage, channel, code, detail)
@@ -364,11 +370,15 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	var transportMu sync.Mutex
 	wasDisconnected := false
 	lastReconnects := 0
+	var lockBusy atomic.Bool
 
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		consumerDone <- consumer(ctx, personal.EventXiaodingTaskAvailable, InternalPersonalEventCallbacks{
+		consumerDone <- consumeRunnerEvents(ctx, consumer, func(err error) {
+			w.logError("stream", "", "STREAM_RETRY", err)
+			lockBusy.Store(true)
+		}, InternalPersonalEventCallbacks{
 			SourceID: runnerPersonalStreamSourceID(binding.DeviceID),
 			OnReady: func() {
 				select {
@@ -427,6 +437,9 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 			return streamExit(err)
 		case <-readyTimer.C:
 			w.logError("stream", "", "READY_TIMEOUT", context.DeadlineExceeded)
+			if lockBusy.Load() {
+				return errRunnerLoginLockBusy
+			}
 			return errors.New("runner event stream ready timeout")
 		case <-ctx.Done():
 			return nil
@@ -461,6 +474,9 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	w.setServerBotsEnabled(regResp.OrcaBotsEnabled)
 	proactiveEnabled, _ := effectiveProactiveNotifyEnabled(regResp.ProactiveNotifyEnabled, regResp.ConfigJSON)
 	w.setServerProactiveNotifyEnabled(proactiveEnabled)
+	// The command that started this worker waits for this file.
+	binding.Health.onConnected()
+	_ = binding.Health.flush()
 	if regResp.BindingLimitReached {
 		fmt.Fprintln(os.Stderr, "[runner] 注册成功。跨企业合计 10 个绑定已满，离线也占名额。可在原企业对小钉说“看看我的本机节点”，核对后再说“解绑节点「旧电脑」”。也可用 dws --profile <原企业> dev runner list --include-offline 和 dev runner unbind --binding-id <ID>。")
 	}
@@ -480,10 +496,12 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	}
 	hbTicker := time.NewTicker(heartbeatEvery)
 	defer hbTicker.Stop()
+	w.hbTicker, w.hbEvery = hbTicker, heartbeatEvery
 
 	if f, isOrca := w.fwd.(*orcaForwarder); isOrca && f.localRunner && orcaBotLocalEnabled() {
 		w.startOrcaBotsDiscoveryLoop(ctx, f)
 		w.startOrcaProactiveNotifyLoop(ctx, f)
+		w.startOrcaAnswerLoop(ctx, f)
 	}
 
 	for {
@@ -516,6 +534,24 @@ func runnerPersonalTransportReady(status transport.StatusSource) bool {
 	// reconnect backoff report reconnecting instead.
 	return status.Observed && (status.State == "connected" || status.State == "idle" ||
 		(status.State == "degraded" && status.Source == "inferred"))
+}
+
+// consumeRunnerEvents restarts the stream when it lost the race for the shared
+// login lock. Other dws processes hold that lock only briefly, so this must
+// not end a runner that is otherwise healthy.
+func consumeRunnerEvents(ctx context.Context, consumer InternalPersonalEventConsumer, onRetry func(error), callbacks InternalPersonalEventCallbacks) error {
+	for {
+		err := consumer(ctx, personal.EventXiaodingTaskAvailable, callbacks)
+		if !isLoginLockBusy(err) {
+			return err
+		}
+		onRetry(err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(runnerLockRetryDelay):
+		}
+	}
 }
 
 func runnerConsumerExitError(ctx context.Context, err error) error {
@@ -568,7 +604,7 @@ func (w *runnerWorker) setServerBotsEnabled(enabled bool) {
 	}
 	w.botsPayload = ""
 	w.botsContentKey = ""
-	w.proactiveNotifyEnabled.Store(false)
+	w.storeProactiveNotifyEnabled(false)
 }
 
 func effectiveProactiveNotifyEnabled(flag *bool, configJSON string) (bool, bool) {
@@ -597,15 +633,39 @@ func (w *runnerWorker) setServerProactiveNotifyEnabled(enabled bool) {
 	if _, isOrca := w.fwd.(*orcaForwarder); !isOrca || !w.botsEnabled.Load() || !w.supportsOrcaProactiveNotify() {
 		enabled = false
 	}
-	prev := w.proactiveNotifyEnabled.Swap(enabled)
-	if enabled && !prev {
+	if w.storeProactiveNotifyEnabled(enabled) && enabled {
 		w.triggerProactiveNotifyScan()
 	}
 }
 
+// storeProactiveNotifyEnabled reports whether the state changed. It prints the
+// first state too: being connected does not mean notifications are on.
+func (w *runnerWorker) storeProactiveNotifyEnabled(enabled bool) bool {
+	changed := w.proactiveNotifyEnabled.Swap(enabled) != enabled
+	if first := w.notifyStatePrinted.CompareAndSwap(false, true); !first && !changed {
+		return false
+	}
+	state := "off"
+	if enabled {
+		state = "on"
+	}
+	fmt.Fprintln(os.Stderr, "[runner] orca_notify="+state)
+	if _, isOrca := w.fwd.(*orcaForwarder); isOrca {
+		w.binding.Health.touch(func(hb *connectHeartbeat) { hb.OrcaNotify = state })
+	}
+	if changed {
+		// The server routes mail by the reported capability.
+		select {
+		case w.botsRefresh <- struct{}{}:
+		default:
+		}
+	}
+	return changed
+}
+
 func (w *runnerWorker) disableUnsupportedProactiveNotify() {
 	w.proactiveNotifyUnsupported.Store(true)
-	w.proactiveNotifyEnabled.Store(false)
+	w.storeProactiveNotifyEnabled(false)
 }
 
 func (w *runnerWorker) triggerProactiveNotifyScan() {
@@ -650,20 +710,13 @@ func (w *runnerWorker) startOrcaBotsDiscoveryLoop(ctx context.Context, f *orcaFo
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		watchPeriod := orcaBotWatchInterval
-		if watchPeriod <= 0 {
-			watchPeriod = runnerOrcaBotWatchPeriod
-		}
 		rescanPeriod := orcaBotRescanInterval
 		if rescanPeriod <= 0 {
 			rescanPeriod = runnerOrcaBotRescanEvery
 		}
-		watchTicker := time.NewTicker(watchPeriod)
-		defer watchTicker.Stop()
 		rescanTicker := time.NewTicker(rescanPeriod)
 		defer rescanTicker.Stop()
 
-		lastDirFP := ""
 		runScan := func() {
 			snap := f.discoverLocalBots(ctx)
 			payload := marshalOrcaBotsSnapshot(snap)
@@ -687,7 +740,6 @@ func (w *runnerWorker) startOrcaBotsDiscoveryLoop(ctx context.Context, f *orcaFo
 		}
 
 		if w.botsEnabled.Load() {
-			lastDirFP = orcaBotsDirFingerprint()
 			runScan()
 		}
 
@@ -699,18 +751,7 @@ func (w *runnerWorker) startOrcaBotsDiscoveryLoop(ctx context.Context, f *orcaFo
 				if !w.botsEnabled.Load() {
 					continue
 				}
-				lastDirFP = orcaBotsDirFingerprint()
 				runScan()
-			case <-watchTicker.C:
-				if !w.botsEnabled.Load() {
-					lastDirFP = ""
-					continue
-				}
-				fp := orcaBotsDirFingerprint()
-				if fp != "" && fp != lastDirFP {
-					lastDirFP = fp
-					runScan()
-				}
 			case <-rescanTicker.C:
 				if !w.botsEnabled.Load() {
 					continue
@@ -722,6 +763,9 @@ func (w *runnerWorker) startOrcaBotsDiscoveryLoop(ctx context.Context, f *orcaFo
 }
 
 func (w *runnerWorker) effectiveCapabilities(caps []string) []string {
+	if w.notifiesOwner() {
+		return append(slices.Clone(caps), runnerCapOrcaMail)
+	}
 	if w.supportsOrcaBots() {
 		return caps
 	}
@@ -789,8 +833,13 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 	}
 	if err != nil {
 		w.logError("heartbeat", "", "RPC_FAILED", err)
+		w.binding.Health.onError(errors.New(runnerDaemonFailure(err)))
 		if isRunnerTerminalRPCError(err) {
 			return err
+		}
+		// Waiting a whole interval would show a working computer as offline.
+		if w.hbTicker != nil {
+			w.hbTicker.Reset(min(w.hbEvery, runnerHeartbeatRetryEvery))
 		}
 		return nil
 	}
@@ -798,15 +847,34 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 		w.logError("heartbeat", "", runnerErrRunnerRevoked, nil)
 		return &runnerRPCError{Tool: runnerToolHeartbeat, Code: runnerErrRunnerRevoked, Message: "runner revoked"}
 	}
+	w.binding.Health.onConnected()
 	w.setServerBotsEnabled(resp.OrcaBotsEnabled)
 	if proactiveEnabled, known := effectiveProactiveNotifyEnabled(resp.ProactiveNotifyEnabled, resp.ConfigJSON); known {
 		w.setServerProactiveNotifyEnabled(proactiveEnabled)
+	}
+	if every := configuredHeartbeatEvery(resp.ConfigJSON); every > 0 {
+		w.hbEvery = every
+	}
+	if w.hbTicker != nil {
+		w.hbTicker.Reset(w.hbEvery)
 	}
 	w.startCompletionReplay(ctx)
 	if resp.HasPendingTasks {
 		w.enqueueWakeup(runnerWakeup{DrainAll: true})
 	}
 	return nil
+}
+
+// configuredHeartbeatEvery is the interval that a heartbeat answer asks for, so
+// that the server can change it without a reconnect. Zero keeps the current one.
+func configuredHeartbeatEvery(configJSON string) time.Duration {
+	var cfg struct {
+		Seconds int `json:"heartbeatIntervalSeconds"`
+	}
+	if json.Unmarshal([]byte(configJSON), &cfg) != nil || cfg.Seconds <= 0 {
+		return 0
+	}
+	return time.Duration(min(max(cfg.Seconds, 5), 300)) * time.Second
 }
 
 func (w *runnerWorker) handleWakeup(ctx context.Context, wake runnerWakeup) error {
@@ -842,10 +910,16 @@ func (w *runnerWorker) handleWakeup(ctx context.Context, wake runnerWakeup) erro
 			return nil
 		}
 		task := *resp.Task
+		// A wake-up can arrive twice, and the server then hands out the same claim.
+		if _, running := w.running.LoadOrStore(task.AssignmentID, struct{}{}); running {
+			<-w.sem
+			return nil
+		}
 		w.wg.Add(1)
 		go func() {
 			defer w.wg.Done()
 			defer func() {
+				w.running.Delete(task.AssignmentID)
 				<-w.sem
 				w.enqueueWakeup(runnerWakeup{DrainAll: true})
 			}()
@@ -1076,7 +1150,10 @@ func (w *runnerWorker) executeTask(parent context.Context, task runnerClaimedTas
 	}
 	taskCtx, cancelTask := context.WithCancel(parent)
 	defer cancelTask()
-	if task.DeadlineMs > 0 {
+	// Mail has a short limit of its own. The server's deadline for it is so near
+	// that a computer whose clock runs ahead would never send any.
+	route, _, _ := extractRunnerOrcaBotRoute(task)
+	if task.DeadlineMs > 0 && (route == nil || !route.Mail) {
 		var deadlineCancel context.CancelFunc
 		taskCtx, deadlineCancel = context.WithDeadline(taskCtx, time.UnixMilli(task.DeadlineMs))
 		defer deadlineCancel()
@@ -1217,7 +1294,7 @@ func (w *runnerWorker) executeTask(parent context.Context, task runnerClaimedTas
 		}
 	}
 
-	if route, _, routeErr := extractRunnerOrcaBotRoute(task); routeErr == nil && route != nil {
+	if route != nil {
 		if title := sanitizeOrcaBotText(route.SessionTitle, 60); title != "" {
 			meta.SessionTitle = title
 		} else if name := sanitizeOrcaBotText(route.BotName, 60); name != "" {
@@ -1441,6 +1518,32 @@ func (w *runnerWorker) ensureIssuedLoadedLocked(s runnerSessionMap) {
 	}
 }
 
+// issuedBotChat returns the chat behind a session this node handed out. Any
+// other session is refused rather than guessed at.
+func (w *runnerWorker) issuedBotChat(f *orcaForwarder, s runnerSessionMap, botID, resumeID string) (string, error) {
+	if resumeID == "" {
+		return "", nil
+	}
+	parsedBotID, chatID, valid := parseOrcaBotSessionID(resumeID)
+	if !valid || parsedBotID != botID {
+		return "", &orcaTurnError{Code: orcaCodeBotSessionMismatch, Detail: "会话标识与目标 Orca Bot 不匹配，本轮未发送"}
+	}
+	if s.mu == nil {
+		return "", errRunnerResumeStrictFailed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.ensureIssuedLoadedLocked(s)
+	state := w.issued[resumeID]
+	if state == "" && botID == f.bot {
+		state = w.issued[chatID]
+	}
+	if state == "" || state == "fenced" {
+		return "", errRunnerResumeStrictFailed
+	}
+	return chatID, nil
+}
+
 func (w *runnerWorker) forwardBotTurn(
 	ctx context.Context,
 	key, resumeID string,
@@ -1459,6 +1562,9 @@ func (w *runnerWorker) forwardBotTurn(
 	if task.ResumeStrict && resumeID == "" {
 		return "", "", errRunnerResumeStrictFailed
 	}
+	if route.Mail {
+		return w.deliverToBot(ctx, f, key, resumeID, route, prompt)
+	}
 	lockKey := "bot:" + route.BotID
 	release, err := w.turns.acquire(ctx, lockKey)
 	if err != nil {
@@ -1467,32 +1573,12 @@ func (w *runnerWorker) forwardBotTurn(
 	defer release()
 
 	s := runnerSessions(w.fwd, key)
-	resumeChatID := ""
-	if resumeID != "" {
-		parsedBotID, parsedChatID, validBotSession := parseOrcaBotSessionID(resumeID)
-		if !validBotSession || parsedBotID != route.BotID {
-			return "", "", &orcaTurnError{Code: orcaCodeBotSessionMismatch, Detail: "会话标识与目标 Orca Bot 不匹配，本轮未发送"}
-		}
-		if s.mu != nil {
-			s.mu.Lock()
-			w.ensureIssuedLoadedLocked(s)
-			issuedState := w.issued[resumeID]
-			if issuedState == "" && route.BotID == f.bot {
-				issuedState = w.issued[parsedChatID]
-			}
-			s.mu.Unlock()
-			if issuedState == "" || issuedState == "fenced" {
-				return "", "", errRunnerResumeStrictFailed
-			}
-		} else {
-			return "", "", errRunnerResumeStrictFailed
-		}
-		resumeChatID = parsedChatID
+	resumeChatID, err := w.issuedBotChat(f, s, route.BotID, resumeID)
+	if err != nil {
+		return "", "", err
 	}
 
-	reply, actualChatID, err := f.forwardRunnerBot(ctx, route.BotID, route.SessionTitle, resumeChatID, route.NewSession, prompt, emit)
-	// forwardRunnerBot checks the admitted chat against the pinned resume ID
-	// and reports a mismatch as submitted with an unknown result.
+	reply, actualChatID, err := w.askBotAndWait(ctx, f, route.BotID, route.SessionTitle, resumeChatID, prompt, emit)
 	if err != nil {
 		// Never return or remember an unconfirmed session ID on failure; Runtime
 		// remains the single authority for session continuity and failed recovery.
@@ -1514,8 +1600,7 @@ func (w *runnerWorker) forwardBotTurn(
 // forwardDefaultBotTask routes ordinary `el.task.v1` dispatches (without an
 // explicit `_xiaoding_route`, e.g., when Runtime has not yet rolled out
 // defaultBotId promotion or orcaBots gray is off) to the node's configured
-// default Orca Bot (`f.bot`), reusing its Home chat on first turn and opening
-// `--chat new` only when Runtime clears resumeID after an existing session.
+// default Orca Bot (`f.bot`) in its Home chat, or in the chat that resumeID names.
 // Plain chatID (without `orca-bot:` prefix) is returned for compatibility with
 // legacy Runtimes that reject bot-prefixed sessions on plain tasks.
 func (w *runnerWorker) forwardDefaultBotTask(
@@ -1568,8 +1653,7 @@ func (w *runnerWorker) forwardDefaultBotTask(
 		}
 	}
 
-	explicitNew := resumeChatID == "" && s.currentID() != ""
-	reply, actualChatID, err := f.forwardRunnerBot(ctx, f.bot, "", resumeChatID, explicitNew, prompt, emit)
+	reply, actualChatID, err := w.askBotAndWait(ctx, f, f.bot, "", resumeChatID, prompt, emit)
 	if err != nil {
 		return "", "", err
 	}

@@ -46,6 +46,7 @@ func opencode2Fixture(t *testing.T) string {
 }
 
 func TestCrossPlatformCoverageOpenCode2ReadOnlyPreviews(t *testing.T) {
+	withoutDesktopAgents(t)
 	clearChannelEnv(t)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "executed")

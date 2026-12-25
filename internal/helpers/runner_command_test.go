@@ -96,6 +96,23 @@ func TestCrossPlatformCoverageRunnerOrcaOptions(t *testing.T) {
 	if out, err := preview("--orca-bot", "codex-bot", "--max-concurrency", "2"); err != nil || !strings.Contains(out, "-orca-home") {
 		t.Fatalf("--orca-bot preview = %q, %v", out, err)
 	}
+	// The background worker replays the typed flags, so it must find the same default.
+	for _, tc := range []struct {
+		channel string
+		args    []string
+		want    int
+	}{{"orca", nil, 8}, {"orca", []string{"--max-concurrency", "1"}, 1}, {"codex", nil, 1}, {"codex", []string{"--max-concurrency", "3"}, 3}} {
+		cmd := newRunnerConnectCommand()
+		if err := cmd.ParseFlags(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if got := runnerMaxConcurrency(cmd, tc.channel); got != tc.want {
+			t.Errorf("%s %v: concurrency = %d, want %d", tc.channel, tc.args, got, tc.want)
+		}
+	}
+	if out, err := preview("--orca-bot", "codex-bot"); err != nil || !strings.Contains(out, `"maxConcurrency": 8`) {
+		t.Fatalf("default concurrency preview = %q, %v", out, err)
+	}
 	for _, args := range [][]string{
 		{"--orca-bot", "codex-bot", "--orca-agent", "codex"},
 		{"--orca-bot", "codex-bot", "--agent-model", "gpt-5"},
@@ -151,6 +168,7 @@ func TestCrossPlatformCoverageRunnerOrcaOptions(t *testing.T) {
 }
 
 func TestCrossPlatformCoverageRunnerDetectAndConnectValidation(t *testing.T) {
+	withoutDesktopAgents(t)
 	cfgDir := t.TempDir()
 	testseam.Swap(t, &runnerCurrentOwner, func() (*runnerIdentity, error) { return &runnerIdentity{selector: "corp:user", corpID: "corp"}, nil })
 	testseam.Swap(t, &runnerConfigDir, func() string { return cfgDir })

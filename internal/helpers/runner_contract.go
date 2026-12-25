@@ -39,15 +39,16 @@ const (
 	xiaodingRunnerServerID = "xiaoding-runner"
 	xiaodingRunnerTarget   = "xiaoding"
 
-	runnerProtocolVersion   = "xiaoding.runner/v2"
-	runnerVersionDefault    = "0.1.0"
-	runnerDefaultHeartbeat  = 25 * time.Second
-	runnerDefaultEventPoll  = 3 * time.Second
-	runnerUnregisterTimeout = 5 * time.Second
-	runnerReadyTimeout      = 45 * time.Second
-	runnerClaimWaitMaxMS    = 2000
-	runnerMaxEventTextBytes = 12 * 1024
-	runnerMaxOutputBytes    = 64*1024 - 128
+	runnerProtocolVersion     = "xiaoding.runner/v2"
+	runnerVersionDefault      = "0.1.0"
+	runnerDefaultHeartbeat    = 25 * time.Second
+	runnerHeartbeatRetryEvery = 10 * time.Second // after one got no answer
+	runnerDefaultEventPoll    = 3 * time.Second
+	runnerUnregisterTimeout   = 5 * time.Second
+	runnerReadyTimeout        = 45 * time.Second
+	runnerClaimWaitMaxMS      = 2000
+	runnerMaxEventTextBytes   = 12 * 1024
+	runnerMaxOutputBytes      = 64*1024 - 128
 
 	runnerOpELTaskV1         = "el.task.v1"
 	runnerOpELOrcaBotV1      = "el.orca_bot.v1"
@@ -70,9 +71,9 @@ const (
 
 	runnerNotifyKindNeedsYou            = "needs_you"
 	runnerNotifyKindAutomationCompleted = "automation_completed"
-	runnerNotifyKindAutomationFailed    = "automation_failed"
-	runnerNotifyKindAutomationWaiting   = "automation_waiting"
 	runnerNotifyKindBotReport           = "bot_report"
+	// Sends no message. A server that does not know it refuses the request.
+	runnerNotifyKindNeedsYouSettled = "needs_you_settled"
 
 	runnerErrUnauthorized            = "UNAUTHORIZED"
 	runnerErrOrgForbidden            = "ORG_FORBIDDEN"
@@ -407,6 +408,11 @@ func (mcpRunnerBridgeClient) NotifyOwner(ctx context.Context, req runnerNotifyRe
 // Never register again or replay an ambiguous transport error.
 func callRunnerMCP(ctx context.Context, tool string, req any, dest any) error {
 	err := callRunnerMCPOnce(ctx, tool, req, dest)
+	// Losing the race for the shared login lock means nothing was sent, so any
+	// call can be repeated. Each attempt already waits for the lock itself.
+	for attempt := 0; attempt < 2 && isLoginLockBusy(err) && ctx.Err() == nil; attempt++ {
+		err = callRunnerMCPOnce(ctx, tool, req, dest)
+	}
 	if err == nil {
 		return nil
 	}
@@ -432,6 +438,14 @@ func callRunnerMCP(ctx context.Context, tool string, req any, dest any) error {
 	}
 	return err
 }
+
+// isLoginLockBusy reports that other dws processes held the shared login lock
+// for the whole wait, before any request was made.
+func isLoginLockBusy(err error) bool {
+	return errors.Is(err, errRunnerLoginLockBusy) || err != nil && strings.Contains(err.Error(), "timeout acquiring token lock")
+}
+
+var errRunnerLoginLockBusy = errors.New("另一个 dws 进程一直占用登录信息，请稍后再试")
 
 func runnerBindingLookupMiss(err error) bool {
 	if runnerErrorCode(err) != runnerErrRunnerNotFound {
@@ -528,6 +542,7 @@ type runnerBinding struct {
 	MaxConcurrency int
 	Profile        string
 	Options        connectAgentOptions
+	Health         *connectHealth // set only for a background worker
 }
 
 const runnerLegacyOrgError = "runner belongs to another organization"
