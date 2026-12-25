@@ -1150,7 +1150,10 @@ func (w *runnerWorker) executeTask(parent context.Context, task runnerClaimedTas
 	}
 	taskCtx, cancelTask := context.WithCancel(parent)
 	defer cancelTask()
-	if task.DeadlineMs > 0 {
+	// Mail has a short limit of its own. The server's deadline for it is so near
+	// that a computer whose clock runs ahead would never send any.
+	route, _, _ := extractRunnerOrcaBotRoute(task)
+	if task.DeadlineMs > 0 && (route == nil || !route.Mail) {
 		var deadlineCancel context.CancelFunc
 		taskCtx, deadlineCancel = context.WithDeadline(taskCtx, time.UnixMilli(task.DeadlineMs))
 		defer deadlineCancel()

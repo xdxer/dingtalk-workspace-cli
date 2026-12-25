@@ -531,7 +531,8 @@ func TestCrossPlatformCoverageOrcaMailRetryAndDrop(t *testing.T) {
 	}
 }
 
-// After a day the server would take a repeat for new, so it is given up.
+// A computer that was off for a day may read its mail before it is online. One
+// mail that never gets through must still not block the rest for good.
 func TestCrossPlatformCoverageOrcaMailGivesUpAfterADay(t *testing.T) {
 	x := newOrcaMailFixture(t)
 	x.open()
@@ -543,9 +544,47 @@ func TestCrossPlatformCoverageOrcaMailGivesUpAfterADay(t *testing.T) {
 		return runnerNotifyData{}, nil
 	}
 	inbox := orcaOK(orcaTestInboxA, orcaTestInbox(orcaTestReply(2, "第二封"), orcaTestReply(1, "第一封")))
-	wantOrcaMail(t, x.collect(inbox, orcaOK("bot list", orcaTestRoster)), "整理周报：第一封", "整理周报：第二封")
+	steps := []orcaStep{inbox, orcaOK("bot list", orcaTestRoster)}
+	for range orcaMailLateTries {
+		wantOrcaMail(t, x.collect(steps...), "整理周报：第一封")
+		if x.w.orcaMailState().Sequence != 0 {
+			t.Fatal("given up too early")
+		}
+		x.now = x.now.Add(orcaNotifyRetryMax)
+		steps = []orcaStep{inbox}
+	}
+	wantOrcaMail(t, x.collect(inbox), "整理周报：第一封", "整理周报：第二封")
 	if x.w.orcaMailState().Sequence != 2 {
 		t.Fatalf("state = %+v", x.w.orcaMailState())
+	}
+}
+
+func TestCrossPlatformCoverageOrcaMailStopsMidway(t *testing.T) {
+	x := newOrcaMailFixture(t)
+	x.open()
+	x.now = x.now.Add(orcaMailMaxAge)
+	x.client.notifyFn = func(runnerNotifyRequest) (runnerNotifyData, error) {
+		return runnerNotifyData{}, &runnerRPCError{Tool: runnerToolNotify, Code: runnerErrProactiveNotifyDisabled}
+	}
+	inbox := orcaOK(orcaTestInboxA, orcaTestInbox(orcaTestReply(2, "第二封"), orcaTestReply(1, "第一封")))
+	wantOrcaMail(t, x.collect(inbox, orcaOK("bot list", orcaTestRoster)), "整理周报：第一封")
+	if x.w.orcaMailState().Sequence != 0 {
+		t.Fatal("old mail must wait until notices are on again")
+	}
+}
+
+// The server's deadline is 30 seconds away, which a fast clock has already passed.
+func TestCrossPlatformCoverageOrcaMailIgnoresAFastClock(t *testing.T) {
+	x := newOrcaMailFixture(t)
+	x.open()
+	x.script(orcaOK(orcaTestShow, orcaTestTerminal("term_1")), orcaOK(orcaTestSend, orcaTestReceipt("req-1", "orca_session_id:home", "run_1")))
+	x.w.executeTask(t.Context(), runnerClaimedTask{
+		TaskID: "task-1", AssignmentID: "a1", Operation: runnerOpELOrcaBotV1, Instruction: "整理一下周报",
+		InputJSON:  `{"_xiaoding_route":{"kind":"orca_bot","botId":"b1","sessionTitle":"整理周报","mail":true}}`,
+		DeadlineMs: time.Now().Add(-5 * time.Second).UnixMilli(),
+	})
+	if got := x.client.completes[0]; got.Status != "completed" {
+		t.Fatalf("complete = %+v", got)
 	}
 }
 
@@ -643,19 +682,30 @@ func TestCrossPlatformCoverageOrcaMailNotices(t *testing.T) {
 	}
 }
 
-// This notice names the mail in its text only.
-func TestCrossPlatformCoverageOrcaMailBotWaitsForOwner(t *testing.T) {
-	x := newOrcaMailFixture(t)
-	x.open()
-	x.sent("msg_3fb39dc78370", "orca-bot:b1:c7")
-	if _, err := x.w.registerProactiveBotChatSession("b1", "c7"); err != nil {
-		t.Fatal(err)
-	}
-	waiting := `周报助手's chat is waiting for its owner to approve or answer something, so 周报助手 hasn't finished your question msg_3fb39dc78370 ("整理周报") yet. 周报助手 continues once they respond there.`
-	inbox := orcaTestInbox(orcaTestMail(1, "run:run_bot", "", "null", waiting))
-	wantOrcaMail(t, x.collect(orcaOK(orcaTestInboxA, inbox), orcaOK("bot list", orcaTestRoster)), "整理周报：它在 Orca 里等你确认，你点过之后它才会接着做。")
-	if req := x.client.notifies[0]; req.BotID != "b1" || req.ChatID != "c7" {
-		t.Fatalf("request = %+v", req)
+// These notices name the mail in their text only.
+func TestCrossPlatformCoverageOrcaMailBotHasNotReadOrFinished(t *testing.T) {
+	const undelivered = `周报助手's chat didn't hand your question msg_3fb39dc78370 ("整理周报") to its agent (the agent did not start), so 周报助手 hasn't read it yet. `
+	for name, tc := range map[string]struct{ body, want string }{
+		"waits for its owner": {`周报助手's chat is waiting for its owner to approve or answer something, so 周报助手 hasn't finished your question msg_3fb39dc78370 ("整理周报") yet. 周报助手 continues once they respond there.`,
+			"它在 Orca 里等你确认，你点过之后它才会接着做。"},
+		"needs a retry": {undelivered + "it waits as a Retry card in that chat, and a later turn won't send it on its own.",
+			"它的会话没启动起来，还没看到这条。去 Orca 里点一下重试，它才会收到。"},
+		"goes out later": {undelivered + "Orca hands it over on that chat's next turn that starts.",
+			"它的会话没启动起来，还没看到这条，下次启动时会收到。"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newOrcaMailFixture(t)
+			x.open()
+			x.sent("msg_3fb39dc78370", "orca-bot:b1:c7")
+			if _, err := x.w.registerProactiveBotChatSession("b1", "c7"); err != nil {
+				t.Fatal(err)
+			}
+			inbox := orcaTestInbox(orcaTestMail(1, "run:run_bot", "", "null", tc.body))
+			wantOrcaMail(t, x.collect(orcaOK(orcaTestInboxA, inbox), orcaOK("bot list", orcaTestRoster)), "整理周报："+tc.want)
+			if req := x.client.notifies[0]; req.BotID != "b1" || req.ChatID != "c7" {
+				t.Fatalf("request = %+v", req)
+			}
+		})
 	}
 }
 

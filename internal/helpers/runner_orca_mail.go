@@ -36,6 +36,7 @@ const (
 	orcaMailObjective = "DingTalk mail for local Orca Bots"
 	orcaMailPageSize  = 50
 	orcaMailReadTries = 3
+	orcaMailLateTries = 5 // for mail older than orcaMailMaxAge
 	orcaMailSentMax   = 100
 
 	orcaMailNote = "\n\n（这是主人在钉钉单聊里发来的。用 `orca orchestration reply` 回这封信，主人在钉钉里就能看到，不用再另外发钉钉。要问主人什么也写在回信里，Orca 里弹出的提问主人在手机上看不到。回信是写给主人的，请用“你”称呼。）"
@@ -274,14 +275,18 @@ func (w *runnerWorker) forwardOrcaMail(ctx context.Context, f *orcaForwarder, re
 		return
 	}
 	for _, row := range f.readOrcaMailAfter(ctx, state.RunID, state.Sequence) {
-		err := w.forwardOrcaMailRow(ctx, f, row, retry.attempts)
-		if err != nil && runnerNow().Sub(row.createdAt()) < orcaMailMaxAge {
-			if ctx.Err() == nil && w.notifiesOwner() {
+		if err := w.forwardOrcaMailRow(ctx, f, row, retry.attempts); err != nil {
+			if ctx.Err() != nil || !w.notifiesOwner() {
+				return
+			}
+			// A computer that slept for days may read its mail before it is online.
+			if runnerNow().Sub(row.createdAt()) < orcaMailMaxAge || retry.attempts < orcaMailLateTries {
 				retry.attempts++
 				retry.atMs = runnerNow().Add(orcaNotifyRetryDelay(retry.attempts)).UnixMilli()
 				w.logError("mail", "", "FORWARD_FAILED", err)
+				return
 			}
-			return
+			w.logError("mail", "", "GAVE_UP", err)
 		}
 		*retry = orcaMailRetry{}
 		w.expectOrcaMail() // a Bot often says "on it" first
@@ -375,7 +380,9 @@ func (w *runnerWorker) orcaMailNotification(ctx context.Context, f *orcaForwarde
 			}
 		}
 	default:
-		text = orcaMailNotice(text)
+		if text = orcaMailNotice(text); text == "" {
+			w.logError("mail", "", "NOTICE_SKIPPED", errors.New(row.ID))
+		}
 	}
 	text = sanitizeOrcaNotifyMultiline(text, orcaBotReplyMaxRunes)
 	if isOrcaNoReplyText(text) {
@@ -410,6 +417,10 @@ func orcaMailNotice(body string) string {
 	switch {
 	case strings.Contains(lower, "chat is waiting for its owner"):
 		return "它在 Orca 里等你确认，你点过之后它才会接着做。"
+	case strings.Contains(lower, "didn't hand your") && strings.Contains(lower, "retry card"):
+		return "它的会话没启动起来，还没看到这条。去 Orca 里点一下重试，它才会收到。"
+	case strings.Contains(lower, "didn't hand your"):
+		return "它的会话没启动起来，还没看到这条，下次启动时会收到。"
 	case strings.Contains(lower, "continues on its own when the limit resets"):
 		return "它的用量到上限了，恢复后会自己接着做。"
 	case !final:
