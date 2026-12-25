@@ -1294,7 +1294,7 @@ func (w *runnerWorker) executeTask(parent context.Context, task runnerClaimedTas
 		}
 	}
 
-	if route, _, routeErr := extractRunnerOrcaBotRoute(task); routeErr == nil && route != nil {
+	if route != nil {
 		if title := sanitizeOrcaBotText(route.SessionTitle, 60); title != "" {
 			meta.SessionTitle = title
 		} else if name := sanitizeOrcaBotText(route.BotName, 60); name != "" {
