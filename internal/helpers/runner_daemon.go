@@ -250,8 +250,10 @@ func runnerDaemonGuide(state, notify string, binding runnerBinding) string {
 	if notify == "off" {
 		b.WriteString("主动通知还没开通：Bot 等你拍板时，暂时不会推到小钉。\n")
 	}
-	b.WriteString("让本机 Agent 会用小钉（交回结果、请你拍板、主动通知）：dws skill setup\n" +
-		"查看状态：dws dev runner status　停止：dws dev runner stop\n")
+	if !runnerSkillInstalled() {
+		b.WriteString("让本机 Agent 会用小钉（交回结果、请你拍板、主动通知）：dws skill setup\n")
+	}
+	b.WriteString("查看状态：dws dev runner status　停止：dws dev runner stop\n")
 	return b.String()
 }
 
@@ -390,6 +392,7 @@ func runnerDaemonFailure(err error) string {
 type runnerDaemonInfo struct {
 	Name      string `json:"name"`
 	BindingID string `json:"bindingId"`
+	Channel   string `json:"channel,omitempty"`
 	State     string `json:"state"`
 	Pid       int    `json:"pid,omitempty"`
 	UptimeSec int64  `json:"uptimeSec,omitempty"`
@@ -417,7 +420,7 @@ func listRunnerDaemons() ([]runnerDaemonInfo, error) {
 			continue
 		}
 		info := runnerDaemonInfo{
-			Name: st.Name, BindingID: st.ClientID, LogPath: daemonLogPath(dir),
+			Name: st.Name, BindingID: st.ClientID, Channel: st.Channel, LogPath: daemonLogPath(dir),
 			Autostart: runnerAutostartEnabled(entry.Name()), State: "stopped", key: entry.Name(),
 		}
 		if runnerSupervisorRunning(st) {

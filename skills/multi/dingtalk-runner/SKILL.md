@@ -60,18 +60,15 @@ dws event send-local --type task_progress --type-description '本机 Bot 的进�
 
 ## 接入和排查
 
-在要接入的电脑上，进入希望 Agent 工作的目录执行。Orca 用户用第一条，其他 Agent 先用 `dws dev runner detect` 查渠道名。
-
 ```sh
-dws dev runner connect --channel orca --orca-bot '<主 Bot 名>' --max-concurrency 8 --daemon
-dws dev runner connect --channel codex --daemon
+dws dev runner setup
 ```
 
-`--daemon` 让连接留在后台，断网、休眠后自动重连，macOS 登录后自动恢复。升级 dws 或换参数后，再执行一次同一条命令。
+自动选择本机 Agent（装了 Orca 就用 Orca Bot），在后台连接并安装技能。有多个 Bot 时加 `--orca-bot '<主 Bot 名>'`，其他 Agent 加 `--channel codex`。断网、休眠后自动重连，macOS 登录后自动恢复。连接异常、升级 dws 后再执行一次，会沿用原来的节点。
 
 | 现象 | 处理 |
 |---|---|
-| 小钉说找不到本机节点 | `dws dev runner status`。没有记录就重新连接；`reconnecting` 看 `lastError` |
+| 小钉说找不到本机节点 | `dws dev runner status`。没有记录就执行 `dws dev runner setup`；`reconnecting` 看 `lastError` |
 | `lastError` 说登录失效 | 主人执行 `dws auth login`，之后会自动连上 |
 | `lastError` 说找不到 Orca 主 Bot | 打开 Orca，之后会自动连上 |
 | 能派活，但收不到选项卡 | 看日志（`logPath`）里最后一条 `orca_notify=`。是 `off` 说明账号还没开通主动通知，告诉主人 |

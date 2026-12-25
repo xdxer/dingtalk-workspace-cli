@@ -62,7 +62,7 @@ func newDevRunnerCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:               "runner",
 		Short:             "小钉 LocalRunner 本地执行节点管理",
-		Long:              "管理本机 LocalRunner 节点。detect 探测可用 Agent，connect 接单（加 --daemon 在后台常驻），status 和 stop 管理本机后台连接，list 查看当前企业节点，unbind 解绑。" + runnerOrganizationHelp,
+		Long:              "管理本机 LocalRunner 节点。setup 一键接入，detect 探测可用 Agent，connect 接单（加 --daemon 在后台常驻），status 和 stop 管理本机后台连接，list 查看当前企业节点，unbind 解绑。" + runnerOrganizationHelp,
 		Annotations:       map[string]string{cli.GrayCommand: runnerGrayCommandID},
 		Args:              cobra.NoArgs,
 		TraverseChildren:  true,
@@ -70,16 +70,18 @@ func newDevRunnerCommand() *cobra.Command {
 		RunE:              groupRunE,
 	}
 	newGroupCommand(root)
-	connect, status, stop := newRunnerConnectCommand(), newRunnerStatusCommand(), newRunnerStopCommand()
+	setup, connect, status, stop := newRunnerSetupCommand(), newRunnerConnectCommand(), newRunnerStatusCommand(), newRunnerStopCommand()
 	// The supervisor only keeps the worker alive, also right after a login without
-	// a network. The worker itself is checked.
-	for cmd, local := range map[*cobra.Command]string{connect: daemonSuperviseFlag, status: cli.GrayLocalAlways, stop: cli.GrayLocalAlways} {
+	// a network. The worker itself is checked. Setup has to run before the first
+	// login, and the connect it starts is checked.
+	for cmd, local := range map[*cobra.Command]string{setup: cli.GrayLocalAlways, connect: daemonSuperviseFlag, status: cli.GrayLocalAlways, stop: cli.GrayLocalAlways} {
 		if cmd.Annotations == nil {
 			cmd.Annotations = map[string]string{}
 		}
 		cmd.Annotations[cli.GrayLocal] = local
 	}
 	root.AddCommand(
+		setup,
 		newRunnerDetectCommand(),
 		connect,
 		newRunnerListCommand(),
@@ -94,7 +96,7 @@ func newDevRunnerCommand() *cobra.Command {
 const runnerOrcaMaxConcurrency = 8
 
 const runnerConnectSchema = `{"type":"object","properties":{"organization":{"type":"string","description":"当前登录企业"},"bindingId":{"type":"string","description":"Runner 绑定 ID"},"deviceId":{"type":"string","description":"本机稳定设备标识"},"name":{"type":"string","description":"Runner 展示名称"},"target":{"type":"string","description":"云端编排宿主"},"channel":{"type":"string","description":"本地 Agent 渠道"},"workspaceName":{"type":"string","description":"脱敏工作区目录名（仅 basename）"},"tags":{"description":"节点路由标签","type":["array","null"],"items":{"type":"string"}},"maxConcurrency":{"type":"integer","description":"节点最大并发数"},"location":{"type":"string","description":"节点位置标识"},"status":{"type":"string","description":"运行结果状态"},"pid":{"type":"integer","description":"后台进程号，仅 --daemon"},"logPath":{"type":"string","description":"后台日志路径，仅 --daemon"},"autostart":{"type":"boolean","description":"登录后是否自动恢复，仅 --daemon"},"orcaNotify":{"type":"string","description":"Orca 主动通知 on 或 off，仅 --daemon"}}}`
-const runnerStatusSchema = `{"type":"object","properties":{"items":{"description":"本机后台 Runner","type":"array","items":{"type":"object","description":"一个后台 Runner","properties":{"name":{"type":"string","description":"Runner 展示名称"},"bindingId":{"type":"string","description":"Runner 绑定 ID"},"state":{"type":"string","description":"connected 已连接，reconnecting 正在重连，stopped 未运行"},"pid":{"type":"integer","description":"后台进程号"},"uptimeSec":{"type":"integer","description":"后台已运行秒数"},"lastError":{"type":"string","description":"最近一次失败的错误码"},"logPath":{"type":"string","description":"日志路径"},"autostart":{"type":"boolean","description":"登录后是否自动恢复"},"orcaNotify":{"type":"string","description":"Orca 主动通知 on 或 off"}}}}}}`
+const runnerStatusSchema = `{"type":"object","properties":{"items":{"description":"本机后台 Runner","type":"array","items":{"type":"object","description":"一个后台 Runner","properties":{"name":{"type":"string","description":"Runner 展示名称"},"bindingId":{"type":"string","description":"Runner 绑定 ID"},"channel":{"type":"string","description":"本地 Agent 渠道"},"state":{"type":"string","description":"connected 已连接，reconnecting 正在重连，stopped 未运行"},"pid":{"type":"integer","description":"后台进程号"},"uptimeSec":{"type":"integer","description":"后台已运行秒数"},"lastError":{"type":"string","description":"最近一次失败的错误码"},"logPath":{"type":"string","description":"日志路径"},"autostart":{"type":"boolean","description":"登录后是否自动恢复"},"orcaNotify":{"type":"string","description":"Orca 主动通知 on 或 off"}}}}}}`
 const runnerStopSchema = `{"type":"object","properties":{"status":{"type":"string","description":"停止结果"},"name":{"type":"string","description":"Runner 展示名称"},"bindingId":{"type":"string","description":"Runner 绑定 ID"}}}`
 const runnerListSchema = `{"type":"object","properties":{"organization":{"type":"string","description":"当前登录企业"},"includeOffline":{"description":"查询是否包含离线节点","type":"boolean"},"items":{"description":"符合查询条件的条目","type":"array","items":{"type":"object","properties":{"bindingId":{"type":"string","description":"Runner 绑定 ID"},"name":{"type":"string","description":"Runner 展示名称"},"channel":{"type":"string","description":"本地 Agent 渠道"},"location":{"type":"string","description":"节点位置标识"},"workspaceName":{"type":"string","description":"脱敏工作区目录名（仅 basename）"},"state":{"type":"string","description":"云端节点状态"},"online":{"type":"boolean","description":"是否在线就绪"},"activeTasks":{"type":"integer","description":"当前执行中的任务数量"},"maxConcurrency":{"type":"integer","description":"节点最大并发数"},"tags":{"description":"节点路由标签","type":["array","null"],"items":{"type":"string"}},"capabilities":{"description":"支持的任务能力","type":["array","null"],"items":{"type":"string"}},"lastHeartbeatMs":{"type":"integer","description":"最近云端心跳时间戳（毫秒）"}}}}}}`
 const runnerDetectSchema = `{"type":"object","properties":{"detectedChannel":{"description":"识别到的 Agent 渠道","type":"string"},"detectedBy":{"description":"宿主环境识别来源","type":"string"},"installedChannels":{"description":"本机已安装的渠道","type":"array","items":{"description":"符合查询条件的条目","type":"string"}},"items":{"description":"符合查询条件的条目","type":"array","items":{"description":"符合查询条件的条目","type":"object","properties":{"channel":{"description":"本地 Agent 渠道","type":"string"},"installed":{"description":"是否已安装","type":"boolean"},"required":{"description":"所需程序或配置","type":"string"},"path":{"description":"本机可执行文件路径","type":"string"},"autoInstall":{"description":"是否可自动安装","type":"boolean"},"installHint":{"description":"安装或配置说明","type":"string"},"command":{"description":"自定义执行命令","type":"string"},"baseURL":{"description":"模型服务地址","type":"string"},"capabilities":{"description":"支持的任务能力","type":"array","items":{"description":"符合查询条件的条目","type":"string"}}}}}}}`

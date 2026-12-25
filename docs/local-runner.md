@@ -1,5 +1,35 @@
 # 小钉本地 Runner
 
+## 一键接入
+
+装好 dws 后，在要接入的电脑上执行：
+
+```sh
+dws dev runner setup
+```
+
+它会自动选择本机 Agent、连接小钉并留在后台、安装技能。装了 Orca 就接 Orca Bot，否则接检测到的第一个 Agent。没有登录会先引导登录，Orca 没打开会先打开它。只有一种情况需要你选：Orca 里有多个 Bot 时，选一个默认接收消息的。在脚本里用 `--orca-bot '<Bot 名>'` 指定，并加 `--yes`。
+
+**连接异常，或升级 dws 之后，再执行一次同一条命令。** 它沿用原来的节点和设置，不会多出一个节点。后台进程用的是连接时的 dws 版本，不重新执行就不会更新。
+
+| 提示 | 处理 |
+|---|---|
+| 还没有登录，或登录已失效 | `dws auth login`，选小钉所在的企业 |
+| 本机有多个登录身份 | 加 `--profile <corpId:userId>`，用 `dws profile list` 查看 |
+| 当前账号未开放 | 账号还没有开通，联系管理员 |
+| Orca 还没启用 Bots | 在 Orca 的 Settings › Bots 里打开并创建一个 Bot |
+| 还没连上 | 后台会一直重试。原因看 `dws dev runner status` 的 `lastError` |
+
+几条建议：
+
+- 一台电脑保留一个后台连接。每人跨企业最多 10 个绑定，离线的也算。
+- 把 Orca 设为开机启动。Orca 没开时连接会等它，但小钉派来的消息到不了 Bot。
+- 电脑合盖休眠时收不到消息，唤醒后自动重连。需要随时可用时，接一台不休眠的电脑。
+- 新建 Bot 后再执行一次，让新 Bot 也装上技能。
+- 接入前后都不需要把密钥写进命令或环境变量，登录信息由 dws 保管。
+
+## 自定义接入
+
 在要执行任务的电脑上运行 `dws dev runner detect`，查看可用的本地 Agent。以 Codex 为例，在希望 Agent 使用的工作目录执行：
 
 ```sh
@@ -15,7 +45,7 @@ dws dev runner connect --type dq --channel codex --name WorkMac-Codex --agent-wo
 
 ## 在后台常驻
 
-加 `--daemon` 后连接留在后台，可以关掉终端：
+`setup` 会自动用后台方式连接。自己写 `connect` 时，加 `--daemon` 后连接留在后台，可以关掉终端：
 
 ```sh
 dws dev runner connect --channel orca --orca-bot '<主 Bot 名>' --max-concurrency 8 --daemon

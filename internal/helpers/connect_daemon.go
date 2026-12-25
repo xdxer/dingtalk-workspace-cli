@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -86,6 +87,9 @@ type daemonState struct {
 	AlwaysOn bool `json:"alwaysOn,omitempty"`
 	// Name is the display name of a LocalRunner node.
 	Name string `json:"name,omitempty"`
+	// Args lets `runner setup` start a LocalRunner node again with the same
+	// settings. Robot connectors leave it empty: theirs may hold a secret.
+	Args []string `json:"args,omitempty"`
 }
 
 // connectDaemonDirOverride lets tests redirect the per-client daemon directory
@@ -436,6 +440,9 @@ func runSupervisor(cmd *cobra.Command) error {
 		Profile:       profile,
 		AlwaysOn:      alwaysOn,
 		Name:          strings.TrimSpace(os.Getenv(daemonNameEnv)),
+	}
+	if st.Name != "" {
+		st.Args = slices.Clone(os.Args[1:])
 	}
 	if err := writeDaemonState(dir, st); err != nil {
 		return apperrors.NewInternal("write daemon pid file: " + err.Error())

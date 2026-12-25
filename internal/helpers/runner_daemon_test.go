@@ -484,7 +484,7 @@ func TestRunnerStatusAndStopWorkOffline(t *testing.T) {
 		return cli.GrayGrants{}, errors.New("offline")
 	}
 	for _, cmd := range newDevRunnerCommand().Commands() {
-		local := cmd.Name() == "status" || cmd.Name() == "stop"
+		local := cmd.Name() == "status" || cmd.Name() == "stop" || cmd.Name() == "setup"
 		if err := cli.CheckGrayExecution(cmd, offline); (err == nil) != local {
 			t.Errorf("%s: err = %v", cmd.Name(), err)
 		}
