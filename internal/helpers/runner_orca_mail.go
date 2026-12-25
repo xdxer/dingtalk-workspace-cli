@@ -264,6 +264,7 @@ func (w *runnerWorker) startOrcaMailLoop(ctx context.Context, f *orcaForwarder) 
 
 type orcaMailRetry struct {
 	attempts int
+	late     int // of these, how many since the mail is older than orcaMailMaxAge
 	atMs     int64
 }
 
@@ -280,7 +281,10 @@ func (w *runnerWorker) forwardOrcaMail(ctx context.Context, f *orcaForwarder, re
 				return
 			}
 			// A computer that slept for days may read its mail before it is online.
-			if runnerNow().Sub(row.createdAt()) < orcaMailMaxAge || retry.attempts < orcaMailLateTries {
+			if runnerNow().Sub(row.createdAt()) >= orcaMailMaxAge {
+				retry.late++
+			}
+			if retry.late <= orcaMailLateTries {
 				retry.attempts++
 				retry.atMs = runnerNow().Add(orcaNotifyRetryDelay(retry.attempts)).UnixMilli()
 				w.logError("mail", "", "FORWARD_FAILED", err)

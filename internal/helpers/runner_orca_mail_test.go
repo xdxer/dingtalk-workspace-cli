@@ -537,6 +537,7 @@ func TestCrossPlatformCoverageOrcaMailGivesUpAfterADay(t *testing.T) {
 	x := newOrcaMailFixture(t)
 	x.open()
 	x.now = x.now.Add(orcaMailMaxAge)
+	x.retry.attempts = 9 // while it was younger; these do not count
 	x.client.notifyFn = func(req runnerNotifyRequest) (runnerNotifyData, error) {
 		if req.EventID == "mail:m1" {
 			return runnerNotifyData{}, errors.New("offline")
