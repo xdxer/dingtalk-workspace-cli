@@ -107,7 +107,7 @@ func TestLongQuestionStaysOnTheCardInFull(t *testing.T) {
 	if c := build(longer); c == nil || utf8.RuneCountInString(c.Title) > orcaChoiceTitleMaxRunes || !strings.Contains(c.Text, "查看更多") || !strings.HasPrefix(c.Context, longer) {
 		t.Fatalf("question beyond the body limit: %+v", c)
 	}
-	if c := build(strings.Repeat("问", 630)); c == nil || len(c.Context) > orcaChoiceContextMaxBytes || !strings.HasSuffix(c.Context, "在 Orca 里看") {
+	if c := build(strings.Repeat("问", 630)); c == nil || len(c.Context) > orcaChoiceContextMaxBytes || !strings.HasSuffix(c.Context, "…\n\n后面的在 Orca 里看。") {
 		t.Fatalf("a cut body must say so: %+v", c)
 	}
 	if c := build("发布吗？"); c == nil || c.Title != "发布吗？" || c.Text != "事项 #12 · 发布新版本" {

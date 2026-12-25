@@ -464,10 +464,10 @@ func TestCrossPlatformCoverageOrcaMailForwarding(t *testing.T) {
 	x.w.proactiveNotifyEnabled.Store(true)
 
 	// Two answers to one mail, newest first as Orca lists them.
-	long := strings.Repeat("长", orcaBotReplyMaxRunes+10)
+	long := strings.Repeat("长", orcaNotifySummaryMaxRunes+10)
 	inbox := orcaTestInbox(orcaTestReply(5, "NO_REPLY"), orcaTestReply(4, long), orcaTestReply(3, "先收到了"))
 	got := x.collect(orcaOK(orcaTestInboxA, inbox))
-	if len(got) != 2 || got[0] != "整理周报：先收到了" || len([]rune(got[1])) < orcaBotReplyMaxRunes || len([]rune(got[1])) > orcaBotReplyMaxRunes+10 {
+	if len(got) != 2 || got[0] != "整理周报：先收到了" || len([]rune(got[1])) < orcaNotifySummaryMaxRunes || len([]rune(got[1])) > orcaNotifySummaryMaxRunes+10 {
 		t.Fatalf("got %d messages", len(got))
 	}
 	first := x.client.notifies[0]

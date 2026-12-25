@@ -33,8 +33,7 @@ import (
 
 const (
 	orcaNotifyLedgerVersion        = 1
-	orcaNotifySummaryMaxRunes      = 1000
-	orcaBotReplyMaxRunes           = 3000 // an answer the owner asked for, unlike a progress note
+	orcaNotifySummaryMaxRunes      = 3000 // what the server shows
 	orcaNotifyErrorSummaryMaxRunes = 320
 	orcaNotifyTitleMaxRunes        = 140
 	orcaNotifyChatTitleMaxRunes    = 60
@@ -50,7 +49,7 @@ const (
 	orcaNotifyDoneTitleMaxNumbers  = 5
 	orcaNotifyDoneNoteMaxRunes     = 200
 	orcaNotifyDoneLineNoteMaxRunes = 60
-	orcaNotifyDoneListMaxRunes     = 520 // the server shows 600
+	orcaNotifyDoneListMaxRunes     = 520
 )
 
 var (
@@ -972,7 +971,7 @@ func fitChoiceContext(body string) string {
 	if len(body) <= orcaChoiceContextMaxBytes {
 		return body
 	}
-	const more = "\n……内容较长，完整内容在 Orca 里看"
+	const more = "…\n\n后面的在 Orca 里看。"
 	return truncateUTF8Bytes(body, orcaChoiceContextMaxBytes-len(more)) + more
 }
 
@@ -1921,7 +1920,7 @@ func (w *runnerWorker) queueLateAnswers(ctx context.Context, f *orcaForwarder, l
 		}
 		late.Delivered = found.answer.sequence
 		changed = true
-		text := sanitizeOrcaNotifyMultiline(found.answer.reply, orcaBotReplyMaxRunes)
+		text := sanitizeOrcaNotifyMultiline(found.answer.reply, orcaNotifySummaryMaxRunes)
 		if text == "" || isOrcaNoReplyText(text) {
 			continue
 		}

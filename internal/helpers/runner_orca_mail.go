@@ -384,7 +384,7 @@ func (w *runnerWorker) orcaMailNotification(ctx context.Context, f *orcaForwarde
 			w.logError("mail", "", "NOTICE_SKIPPED", errors.New(row.ID))
 		}
 	}
-	text = sanitizeOrcaNotifyMultiline(text, orcaBotReplyMaxRunes)
+	text = sanitizeOrcaNotifyMultiline(text, orcaNotifySummaryMaxRunes)
 	if isOrcaNoReplyText(text) {
 		return req, false, nil
 	}
