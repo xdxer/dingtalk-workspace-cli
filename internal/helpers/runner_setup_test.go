@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,6 +45,8 @@ type setupRig struct {
 	noSkill  bool
 	loginErr error
 	heart    connectHeartbeat
+	trials   []string        // Agents asked before connecting
+	mute     map[string]bool // Agents that do not answer
 }
 
 // connect returns the last connect command, starting at its flags.
@@ -112,6 +115,16 @@ func newSetupRig(t *testing.T) *setupRig {
 	daemonDetachEnabled = true
 	daemonProcessAlive = func(int) bool { return true }
 	helperSleep = func(time.Duration) {}
+	testseam.Swap(t, &runnerSetupTrial, func(_ context.Context, ch, _ string) error {
+		r.trials = append(r.trials, ch)
+		if r.mute[ch] {
+			return errors.New("signed out")
+		}
+		return nil
+	})
+	for _, name := range []string{"DWS_AGENT_CHANNEL", "CLAUDECODE", "QODER_CLI", "QODERCLI_INTEGRATION_MODE", "DWS_AGENT_CMD"} {
+		t.Setenv(name, "")
+	}
 	testseam.Swap(t, &runnerSetupDWS, func(_ context.Context, env []string, _ io.Reader, _ io.Writer, args ...string) error {
 		r.calls = append(r.calls, args)
 		switch args[0] {
@@ -169,6 +182,17 @@ func runSetup(t *testing.T, stdin string, args ...string) (string, string, error
 	cmd.SetArgs(append([]string{"setup"}, args...))
 	err := cmd.ExecuteContext(context.Background())
 	return out.String(), errOut.String(), err
+}
+
+// withoutDesktopAgents hides the apps that the machine running the test has.
+func withoutDesktopAgents(t *testing.T) {
+	t.Helper()
+	specs := maps.Clone(agentSpecs)
+	for ch, spec := range specs {
+		spec.globs = nil
+		specs[ch] = spec
+	}
+	testseam.Swap(t, &agentSpecs, specs)
 }
 
 func wantArgs(t *testing.T, got []string, want ...string) {
@@ -266,23 +290,139 @@ func TestRunnerSetupSaysWhatOrcaNeeds(t *testing.T) {
 	}
 }
 
-func TestRunnerSetupUsesOtherAgentsWithoutOrca(t *testing.T) {
+func TestRunnerSetupPicksTheFirstAgentThatAnswers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		installed, mute []string
+		host            string
+		args            []string
+		trials          []string
+		want, wantErr   string
+	}{
+		"codex":             {installed: []string{"qoder", "codex"}, trials: []string{"codex"}, want: "codex"},
+		"codex signed out":  {installed: []string{"qoder", "codex"}, mute: []string{"codex"}, trials: []string{"codex", "qoder"}, want: "qoder"},
+		"run inside qoder":  {installed: []string{"qoder", "codex"}, host: "1", trials: []string{"qoder"}, want: "qoder"},
+		"named":             {installed: []string{"qoder", "codex"}, args: []string{"--channel", "qoder"}, trials: []string{"qoder"}, want: "qoder"},
+		"named without one": {args: []string{"--channel", "opencode"}, want: "opencode"},
+		"nobody answers":    {installed: []string{"qoder"}, mute: []string{"qoder"}, trials: []string{"qoder"}, wantErr: "还不能回答"},
+		"nothing installed": {wantErr: "请先装好并登录 Codex"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSetupRig(t)
+			t.Setenv("PATH", t.TempDir())
+			t.Setenv("QODER_CLI", tc.host)
+			withoutDesktopAgents(t)
+			r.mute = map[string]bool{}
+			for _, ch := range tc.mute {
+				r.mute[ch] = true
+			}
+			testseam.Swap(t, &runnerSetupInstalled, func(ch string) bool { return slices.Contains(tc.installed, ch) })
+			_, said, err := runSetup(t, "", tc.args...)
+			if !slices.Equal(r.trials, tc.trials) {
+				t.Errorf("asked %q", r.trials)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || r.count("connect") != 0 {
+					t.Errorf("err = %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantArgs(t, r.connect(), "--channel="+tc.want)
+			if auto := slices.Contains(r.connect(), "--agent-permission-mode=auto"); auto != slices.Contains(runnerAutoChannels, tc.want) {
+				t.Errorf("connect = %q", r.connect())
+			}
+			if len(tc.mute) > 0 && !strings.Contains(said, "没有回答") {
+				t.Errorf("said %q", said)
+			}
+		})
+	}
+}
+
+func TestRunnerSetupGivesTheAgentAFolder(t *testing.T) {
 	r := newSetupRig(t)
-	testseam.Swap(t, &runnerSetupInstalled, func(string) bool { return false })
-	if _, _, err := runSetup(t, "", "--channel", "codex", "--name", "Desk"); err != nil {
+	testseam.Swap(t, &runnerSetupInstalled, func(ch string) bool { return ch == "codex" })
+	connect := func(args ...string) []string {
+		t.Helper()
+		if _, _, err := runSetup(t, "", args...); err != nil {
+			t.Fatal(err)
+		}
+		return r.connect()
+	}
+	t.Chdir(r.home)
+	home, _ := os.Getwd()
+	r.home = home
+	wantArgs(t, connect("--name", "A"), "--agent-workdir="+filepath.Join(home, "Xiaoding"))
+	if !isDir(filepath.Join(home, "Xiaoding")) {
+		t.Error("the folder was not made")
+	}
+	project := filepath.Join(home, "shop")
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	wantArgs(t, r.connect(), "--channel=codex", "--name=Desk")
-	if hasRunnerArg(r.connect(), "orca-bot") || hasRunnerArg(r.connect(), "agent-workdir") {
-		t.Errorf("codex works in the current folder: %q", r.connect())
+	if err := os.MkdirAll(filepath.Join(project, "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(project, "api"))
+	wantArgs(t, connect("--name", "B"), "--agent-workdir="+project)
+	other := t.TempDir()
+	wantArgs(t, connect("--name", "C", "--agent-workdir", other), "--agent-workdir="+other)
+	if _, _, err := runSetup(t, "", "--name", "D", "--agent-workdir", filepath.Join(other, "typo")); err == nil {
+		t.Error("a mistyped folder must not be made")
 	}
 
-	r = newSetupRig(t)
-	testseam.Swap(t, &runnerSetupInstalled, func(string) bool { return false })
-	t.Setenv("CODEX_THREAD_ID", "")
-	t.Setenv("PATH", t.TempDir())
-	if _, _, err := runSetup(t, ""); err == nil && r.count("connect") != 1 {
-		t.Error("setup neither connected nor explained")
+	// Running it again elsewhere must not move the node, unless told to.
+	saved := []string{"dev", "runner", "connect", "--channel=codex", "--agent-workdir=/old", "--binding-id=lr-1", "--name=Old"}
+	saveSetupNode(t, "lr-1", "Old", "codex", saved, r.heart)
+	got := connect("--name", "Old")
+	wantArgs(t, got, "--agent-workdir=/old")
+	if hasRunnerArg(got, "agent-permission-mode") {
+		t.Error("an existing node got other permissions")
+	}
+	saveSetupNode(t, "lr-1", "Old", "codex", saved, r.heart)
+	if got = connect("--name", "Old", "--agent-workdir", "/new"); slices.Index(got, "--agent-workdir=/new") < slices.Index(got, "--agent-workdir=/old") {
+		t.Errorf("the new folder must win: %q", got)
+	}
+}
+
+func TestRunnerSetupStaysInTheWindowWithoutABackground(t *testing.T) {
+	r := newSetupRig(t)
+	testseam.Swap(t, &runnerSetupInstalled, func(ch string) bool { return ch == "codex" })
+	daemonDetachEnabled = false
+	out, said, err := runSetup(t, "")
+	if err != nil || !strings.Contains(said, "保持这个窗口打开") || !strings.Contains(out, `"state": "stopped"`) {
+		t.Fatalf("out = %s, said = %s, err = %v", out, said, err)
+	}
+	if hasRunnerArg(r.connect(), "daemon") {
+		t.Errorf("connect = %q", r.connect())
+	}
+	if out, _, err = runSetup(t, "", "--dry-run"); err != nil || !strings.Contains(out, "connect_in_this_window") {
+		t.Errorf("out = %s, err = %v", out, err)
+	}
+}
+
+func TestRunnerSetupTrialNeedsAnAnswer(t *testing.T) {
+	t.Setenv("DWS_AGENT_CMD", "")
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "qodercli")
+	t.Setenv("PATH", dir+":/bin:/usr/bin")
+	for reply, ok := range map[string]bool{
+		`echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'`: true,
+		`echo 'Not logged in' >&2; exit 1`:                                            false,
+	} {
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$@\" > '"+dir+"/args'\ncat >/dev/null\n"+reply+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := runnerSetupTrial(context.Background(), "qoder", dir); (err == nil) != ok {
+			t.Errorf("%s: err = %v", reply, err)
+		}
+		if args, _ := os.ReadFile(filepath.Join(dir, "args")); !strings.Contains(string(args), "--permission-mode auto") {
+			t.Errorf("tasks run with other permissions: %s", args)
+		}
+	}
+	if err := runnerSetupTrial(context.Background(), "nope", dir); err == nil {
+		t.Error("want an error")
 	}
 }
 
@@ -414,10 +554,6 @@ func TestRunnerSetupRefusesWhereItWouldDoHarm(t *testing.T) {
 	if _, _, err := runSetup(t, ""); err == nil || !strings.Contains(err.Error(), "自己的终端") {
 		t.Errorf("err = %v", err)
 	}
-	daemonDetachEnabled = false
-	if _, _, err := runSetup(t, ""); err == nil || !strings.Contains(err.Error(), "前台") {
-		t.Errorf("err = %v", err)
-	}
 	if len(r.calls) != 0 {
 		t.Errorf("ran %q", r.calls)
 	}
@@ -455,5 +591,82 @@ func TestRunnerSetupAsksNobodyOnDevNull(t *testing.T) {
 	testseam.Swap(t, &os.Stdin, null)
 	if runnerSetupInteractive() {
 		t.Error("an agent without a terminal would be asked a question")
+	}
+}
+
+func TestRunnerAutoPermissionReachesTheAgent(t *testing.T) {
+	t.Setenv("DWS_AGENT_CMD", "")
+	dir := t.TempDir()
+	for _, bin := range []string{"codex", "claude", "qodercli"} {
+		if err := os.WriteFile(filepath.Join(dir, bin), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	for _, ch := range runnerAutoChannels {
+		cmd := newRunnerConnectCommand()
+		if err := cmd.ParseFlags([]string{"--agent-permission-mode", "auto"}); err != nil {
+			t.Fatal(err)
+		}
+		opts, err := parseRunnerAgentOptions(cmd, ch)
+		if err != nil || !opts.Auto || opts.Yolo || opts.CodexInitialPermissionMode != "auto" {
+			t.Fatalf("%s: opts = %+v, err = %v", ch, opts, err)
+		}
+		fwd, err := runnerNewForwarder(context.Background(), runnerBinding{Channel: ch, BindingID: "b", Options: opts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch f := fwd.(type) {
+		case *codexAppServerForwarder:
+			if p := f.threadParams(""); p["approvalsReviewer"] != "auto_review" || p["sandbox"] != "workspace-write" {
+				t.Errorf("codex params = %v", p)
+			}
+		case *qoderStreamForwarder:
+			if args := strings.Join(f.commandArgs(), " "); !strings.Contains(args, "--permission-mode auto") || strings.Contains(args, "--tools") {
+				t.Errorf("%s args = %s", ch, args)
+			}
+		case *execForwarder:
+			for _, argv := range [][]string{f.argv, f.streamArgv} {
+				if !strings.HasSuffix(strings.Join(argv, " "), "--permission-mode auto") {
+					t.Errorf("%s argv = %q", ch, argv)
+				}
+			}
+		}
+	}
+	cmd := newRunnerConnectCommand()
+	_ = cmd.ParseFlags([]string{"--agent-permission-mode", "auto"})
+	if _, err := parseRunnerAgentOptions(cmd, "opencode"); err == nil {
+		t.Error("an Agent without its own review must refuse auto")
+	}
+}
+
+func TestRunnerFindsAgentsOutsideThePath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	bin := filepath.Join(home, ".qoder", "bin", "qodercli", "qodercli-1.2.3")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := locateBinary(agentSpecs["qoder"].bins, agentSpecs["qoder"].globs); !ok || got != bin {
+		t.Errorf("got %q, %v", got, ok)
+	}
+}
+
+func TestRunnerKeepsTheProxyAfterARestart(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+	t.Setenv("ALL_PROXY", "http://me:secret@proxy:80")
+	env := runnerDaemonEnv("k", runnerBinding{})
+	if !slices.Contains(env, [2]string{"HTTPS_PROXY", "http://127.0.0.1:7890"}) {
+		t.Error("an Agent behind a local proxy loses its model after a restart")
+	}
+	for _, kv := range env {
+		if strings.Contains(kv[1], "secret") {
+			t.Errorf("password kept in %s", kv[0])
+		}
 	}
 }

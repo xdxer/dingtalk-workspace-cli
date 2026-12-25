@@ -321,6 +321,9 @@ type connectAgentOptions struct {
 	// Codex switches sandbox from read-only to workspace-write; Qoder
 	// re-enables skills and user settings. Use with caution.
 	Yolo bool
+	// Auto lets the agent work in its folder, and its own reviewer decides on
+	// anything beyond. For LocalRunner nodes, where nobody can answer a prompt.
+	Auto bool `json:",omitempty"`
 }
 
 // isStreamBridgeChannel reports whether a channel is wired through the Go-native
@@ -710,6 +713,9 @@ func locateBinary(names []string, globs []string) (string, bool) {
 		}
 	}
 	for _, g := range globs {
+		if rest, ok := strings.CutPrefix(g, "~/"); ok {
+			g = filepath.Join(homeDir(), rest)
+		}
 		matches, _ := filepath.Glob(g)
 		for _, m := range matches {
 			if info, err := os.Stat(m); err == nil && !info.IsDir() {
@@ -838,6 +844,8 @@ var agentSpecs = map[string]agentSpec{
 		install: []string{"npm", "i", "-g", "@anthropic-ai/claude-code"}, hint: "npm i -g @anthropic-ai/claude-code",
 		modelFlag: "--model", ccSessions: true},
 	"codex": {app: "OpenAI Codex CLI", bins: []string{"codex"},
+		// The desktop app carries its own CLI and shares its login.
+		globs:   []string{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "/Applications/Codex.app/Contents/Resources/codex"},
 		install: []string{"npm", "i", "-g", "@openai/codex"}, hint: "npm i -g @openai/codex",
 		modelFlag: "-m"},
 	"gemini": {app: "Gemini API",
@@ -879,7 +887,7 @@ var agentSpecs = map[string]agentSpec{
 	// qodercli supports addressable sessions; DWS persists the conversation
 	// mapping like other --session-id/--resume CLIs so restarts can resume.
 	"qoder": {app: "Qoder", bins: []string{"qodercli"},
-		globs:          []string{"/Applications/Qoder.app/Contents/Resources/app/resources/bin/*/qodercli"},
+		globs:          []string{"~/.local/bin/qodercli", "~/.qoder/bin/qodercli/qodercli*", "/Applications/Qoder.app/Contents/Resources/app/resources/bin/*/qodercli"},
 		argvTail:       []string{"-o", "text", "--max-turns", "30", "-p"},
 		streamArgvTail: []string{"-o", "stream-json", "--max-turns", "30", "-p"},
 		streamParser:   "qoder", hint: "https://qoder.com",
@@ -1220,6 +1228,10 @@ func newLocalAgentForwarder(channel, scopeID string, opts connectAgentOptions) (
 				streamArgv = append(streamArgv, "--permission-mode", "bypassPermissions", "--dangerously-skip-permissions")
 			}
 		}
+	}
+	if !overridden && opts.Auto && channel == "claudecode" {
+		argv = append(argv, "--permission-mode", "auto")
+		streamArgv = append(streamArgv, "--permission-mode", "auto")
 	}
 	base := &execForwarder{name: channel, argv: argv, env: env, timeout: timeout,
 		workDir: opts.WorkDir, sessions: sessions,

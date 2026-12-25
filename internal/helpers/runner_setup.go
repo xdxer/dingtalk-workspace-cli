@@ -46,6 +46,8 @@ const (
 	runnerSetupOpenOrca  = 60 * time.Second
 	runnerSetupTries     = 3
 	runnerSetupRetryWait = 5 * time.Second
+	runnerSetupTrialWait = 2 * time.Minute
+	runnerSetupFolder    = "Xiaoding"
 )
 
 // Settings of other channels that `connect` refuses for an Orca Bot, which uses
@@ -62,6 +64,21 @@ var (
 		installed, _ := connectCliStatus(channel)["installed"].(bool)
 		return installed
 	}
+	// runnerSetupTrial asks the Agent for one word, the way a task will reach it.
+	runnerSetupTrial = func(ctx context.Context, channel, workDir string) error {
+		ctx, cancel := context.WithTimeout(context.WithValue(ctx, runnerTurnKey{}, runnerTurn{}), runnerSetupTrialWait)
+		defer cancel()
+		fwd, err := runnerNewForwarder(ctx, runnerBinding{Channel: channel, BindingID: "setup-trial",
+			Options: connectAgentOptions{WorkDir: workDir, Auto: true, CodexInitialPermissionMode: "auto"}})
+		if err != nil {
+			return err
+		}
+		if closer, ok := fwd.(forwarderCloser); ok {
+			defer func() { _ = closer.close() }()
+		}
+		_, err = fwd.forward(ctx, "", "连接测试。不要使用工具，只回复 ok")
+		return err
+	}
 	// runnerSetupDWS runs this same dws binary.
 	runnerSetupDWS = func(ctx context.Context, env []string, in io.Reader, errOut io.Writer, args ...string) error {
 		exe, err := daemonExecutable()
@@ -74,7 +91,7 @@ var (
 	}
 )
 
-const runnerSetupSchema = `{"type":"object","properties":{"name":{"type":"string","description":"Runner 展示名称"},"bindingId":{"type":"string","description":"Runner 绑定 ID"},"channel":{"type":"string","description":"本地 Agent 渠道"},"state":{"type":"string","description":"connected 已连接，reconnecting 正在重连"},"lastError":{"type":"string","description":"还没连上的原因"},"autostart":{"type":"boolean","description":"登录后是否自动恢复"},"orcaNotify":{"type":"string","description":"Orca 主动通知 on 或 off"},"skill":{"type":"boolean","description":"本机 Agent 的小钉技能是否装好"},"logPath":{"type":"string","description":"日志路径"}}}`
+const runnerSetupSchema = `{"type":"object","properties":{"name":{"type":"string","description":"Runner 展示名称"},"bindingId":{"type":"string","description":"Runner 绑定 ID"},"channel":{"type":"string","description":"本地 Agent 渠道"},"workDir":{"type":"string","description":"Agent 工作目录，仅首次接入"},"state":{"type":"string","description":"connected 已连接，reconnecting 正在重连，stopped 前台连接已结束"},"lastError":{"type":"string","description":"还没连上的原因"},"autostart":{"type":"boolean","description":"登录后是否自动恢复"},"orcaNotify":{"type":"string","description":"Orca 主动通知 on 或 off"},"skill":{"type":"boolean","description":"本机 Agent 的小钉技能是否装好"},"logPath":{"type":"string","description":"日志路径"}}}`
 
 func newRunnerSetupCommand() *cobra.Command {
 	channels := append([]string{"auto"}, runnerSupportedChannels()...)
@@ -82,7 +99,8 @@ func newRunnerSetupCommand() *cobra.Command {
 		PostMount: deapAgentNoArgs,
 		Use:       "setup",
 		Short:     "一键把这台电脑接入小钉",
-		Long: "自动选择本机 Agent（装了 Orca 就用 Orca Bot），在后台连接小钉，并安装技能。没有登录时会先引导登录，Orca 没打开时会先打开它。\n" +
+		Long: "自动选择本机 Agent（装了 Orca 就用 Orca Bot，否则用第一个能正常回答的 Codex、Claude Code 或 Qoder），在后台连接小钉，并安装技能。没有登录时会先引导登录，Orca 没打开时会先打开它。\n" +
+			"在项目目录里执行，Agent 就在这个项目里工作。在别处执行，用主目录下的 Xiaoding 文件夹。Windows 上连接占用当前窗口。\n" +
 			"可以重复执行：连接异常、升级 dws 之后再执行一次，会沿用原来的节点和设置。" + runnerOrganizationHelp,
 		Example: "  dws dev runner setup\n" +
 			"  dws dev runner setup --orca-bot '<主 Bot 名>'\n" +
@@ -94,6 +112,7 @@ func newRunnerSetupCommand() *cobra.Command {
 		Flags: []LeafFlag{
 			{Name: "channel", Default: "auto", Enum: channels, Usage: "本地 Agent 渠道，默认自动选择", Trim: true},
 			{Name: "orca-bot", Usage: "默认主 Orca Bot（名称或 ID），有多个 Bot 时用它指定", Trim: true},
+			{Name: "agent-workdir", Usage: "Agent 工作目录。默认用当前项目，不在项目里时用 ~/Xiaoding", Trim: true},
 			{Name: "name", Usage: "节点名称，这台电脑上有多个后台连接时用它指定", Trim: true},
 		},
 		Contract: LeafContract{
@@ -109,7 +128,7 @@ func newRunnerSetupCommand() *cobra.Command {
 			Result:      runnerResultSpec(runnerSetupSchema),
 			Interface:   &contract.InterfaceSpec{Mode: contract.InterfaceModeComposite, Availability: contract.InterfaceAvailable, Reason: "编排登录、后台连接和技能安装"},
 			Parameters: []contract.ParamDecl{
-				{Name: "channel", Property: "channel"}, {Name: "orca-bot", Property: "orcaBot"}, {Name: "name", Property: "name"},
+				{Name: "channel", Property: "channel"}, {Name: "orca-bot", Property: "orcaBot"}, {Name: "agent-workdir", Property: "agentWorkdir"}, {Name: "name", Property: "name"},
 			},
 			Selection: contract.SelectionSpec{
 				AgentSummary: "一键把这台电脑接入小钉",
@@ -122,9 +141,6 @@ func newRunnerSetupCommand() *cobra.Command {
 }
 
 func validateRunnerSetup(cmd *cobra.Command, _ []string) error {
-	if !daemonDetachEnabled {
-		return apperrors.NewValidation("当前系统不支持后台连接，请用 dws dev runner connect 在前台运行")
-	}
 	if os.Getenv(runnerTaskEnv) != "" {
 		return apperrors.NewValidation("这里正在执行小钉派来的任务，重新接入会中断它。请主人在自己的终端里执行")
 	}
@@ -152,13 +168,20 @@ func runRunnerSetup(cmd *cobra.Command, _ []string) error {
 	if saved != nil {
 		channel = saved.Channel
 	}
-	if channel == "" {
-		if channel, err = runnerSetupChannel(cmd); err != nil {
+	workDir := devAppStringFlag(cmd, "agent-workdir")
+	if workDir == "" && saved == nil {
+		workDir = runnerSetupWorkDir()
+	}
+	if saved == nil && channel != "orca" {
+		if channel, err = runnerSetupChannel(cmd, channel, workDir); err != nil {
 			return err
 		}
 	}
 	if commandDryRun(cmd) {
 		steps := []string{"sign_in_if_needed", "connect_in_background", "restore_after_login", "install_skills"}
+		if !daemonDetachEnabled {
+			steps = []string{"sign_in_if_needed", "install_skills", "connect_in_this_window"}
+		}
 		if channel == "orca" {
 			steps = append([]string{"open_orca_if_needed", "choose_default_bot"}, steps...)
 		}
@@ -199,18 +222,33 @@ func runRunnerSetup(cmd *cobra.Command, _ []string) error {
 		}
 		// Bots work in their own folders. This one outlives the folder the command
 		// happens to run in.
-		if home, err := runnerSetupHome(); err == nil && saved == nil && isDir(filepath.Join(home, ".orca")) {
-			args = append(args, "--agent-workdir="+filepath.Join(home, ".orca"))
+		if home, err := runnerSetupHome(); err == nil && saved == nil && !cmd.Flags().Changed("agent-workdir") {
+			workDir = ""
+			if orca := filepath.Join(home, ".orca"); isDir(orca) {
+				workDir = orca
+			}
 		}
+	} else if saved == nil && slices.Contains(runnerAutoChannels, channel) {
+		args = append(args, "--agent-permission-mode=auto")
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s 会在 %s 里直接干活，超出范围的操作由它自带的审核决定。\n", agentSpecs[channel].app, workDir)
+	}
+	if workDir != "" {
+		args = append(args, "--agent-workdir="+workDir)
 	}
 	if profile := auth.RuntimeProfile(); profile != "" {
 		args = append(args, "--profile="+profile)
 	}
-	args = append(args, "--daemon", "--yes")
+	args = append(args, "--yes")
+	if daemonDetachEnabled {
+		args = append(args, "--daemon")
+	}
 
 	skill := installRunnerSkill(cmd, env)
 	if err := runnerSetupConnect(cmd, env, args); err != nil {
 		return err
+	}
+	if !daemonDetachEnabled {
+		return writeDWSMachineEnvelope(cmd, map[string]any{"channel": channel, "workDir": workDir, "state": "stopped", "autostart": false, "skill": skill})
 	}
 	node, err := connectedRunner(channel, args)
 	if err != nil {
@@ -220,7 +258,7 @@ func runRunnerSetup(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintf(cmd.ErrOrStderr(), "还没连上的原因：%s。处理后会自动连上，不用再执行一次。\n", node.LastError)
 	}
 	return writeDWSMachineEnvelope(cmd, map[string]any{
-		"name": node.Name, "bindingId": node.BindingID, "channel": channel, "state": node.State, "lastError": node.LastError,
+		"name": node.Name, "bindingId": node.BindingID, "channel": channel, "workDir": workDir, "state": node.State, "lastError": node.LastError,
 		"autostart": node.Autostart, "orcaNotify": node.Notify, "skill": skill, "logPath": node.LogPath,
 	})
 }
@@ -274,11 +312,68 @@ func isDir(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-func runnerSetupChannel(cmd *cobra.Command) (string, error) {
-	if orcaBotLocalEnabled() && runnerSetupInstalled("orca") {
+// runnerSetupChannel settles which Agent takes the tasks. An installed Agent may
+// be signed out or cut off from its model, which would only show with the first
+// task, so the first one that answers wins.
+func runnerSetupChannel(cmd *cobra.Command, named, workDir string) (string, error) {
+	if named == "" && orcaBotLocalEnabled() && runnerSetupInstalled("orca") {
 		return "orca", nil
 	}
-	return resolveRunnerChannel(cmd)
+	if cmd.Flags().Changed("agent-workdir") && !isDir(workDir) {
+		return "", apperrors.NewValidation("--agent-workdir 必须是存在的目录")
+	}
+	if !commandDryRun(cmd) {
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			return "", apperrors.NewValidation("工作目录建不出来：" + err.Error())
+		}
+	}
+	candidates := []string{named}
+	if named == "" {
+		candidates = slices.DeleteFunc(slices.Clone(runnerAutoChannels), func(ch string) bool { return !runnerSetupInstalled(ch) })
+		// The Agent that runs this command comes first.
+		if host, _ := resolveConnectChannel(""); slices.Contains(candidates, host) {
+			candidates = append([]string{host}, slices.DeleteFunc(candidates, func(ch string) bool { return ch == host })...)
+		} else if host != "" || len(candidates) == 0 {
+			ch, err := resolveRunnerChannel(cmd)
+			if err != nil {
+				return "", apperrors.NewValidation("没有找到能用的本机 Agent。请先装好并登录 Codex、Qoder 或 Claude Code 中的一个，再执行一次 dws dev runner setup")
+			}
+			return ch, nil
+		}
+	}
+	if commandDryRun(cmd) || !slices.Contains(runnerAutoChannels, candidates[0]) {
+		return candidates[0], nil
+	}
+	for _, ch := range candidates {
+		app := agentSpecs[ch].app
+		fmt.Fprintf(cmd.ErrOrStderr(), "正在确认 %s 能正常回答…\n", app)
+		if err := runnerSetupTrial(cmd.Context(), ch, workDir); err == nil {
+			return ch, nil
+		} else if cmd.Context().Err() != nil {
+			return "", cmd.Context().Err()
+		}
+		bin, _ := connectCliStatus(ch)["path"].(string)
+		if bin == "" {
+			bin = agentSpecs[ch].bins[0]
+		}
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s 没有回答。请在终端运行 %s，登录并确认能正常对话。\n", app, bin)
+	}
+	return "", apperrors.NewValidation("本机 Agent 还不能回答，处理办法见上面。好了再执行一次 dws dev runner setup")
+}
+
+// runnerSetupWorkDir is the project the command runs in. Anywhere else, most
+// often the home folder, the Agent gets a folder of its own instead of
+// everything the owner has.
+func runnerSetupWorkDir() string {
+	home, _ := runnerSetupHome()
+	if dir, err := os.Getwd(); err == nil {
+		for ; dir != home && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+				return dir
+			}
+		}
+	}
+	return filepath.Join(home, runnerSetupFolder)
 }
 
 // runnerSetupBots lists the local Bots and opens Orca first when it is closed.
@@ -356,7 +451,11 @@ func runnerSetupConnect(cmd *cobra.Command, env, args []string) error {
 			return err
 		}
 	}
-	fmt.Fprintln(cmd.ErrOrStderr(), "正在连接小钉，最多等一分钟…")
+	if daemonDetachEnabled {
+		fmt.Fprintln(cmd.ErrOrStderr(), "正在连接小钉，最多等一分钟…")
+	} else {
+		fmt.Fprintln(cmd.ErrOrStderr(), "正在连接小钉。这个系统还不能留在后台，请保持这个窗口打开，按 Ctrl+C 结束。")
+	}
 	for try := 1; ; try++ {
 		err := runnerSetupDWS(cmd.Context(), env, nil, cmd.ErrOrStderr(), args...)
 		if err == nil || cmd.Context().Err() != nil {

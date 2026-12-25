@@ -194,7 +194,7 @@ func newRunnerConnectCommand() *cobra.Command {
 			{Name: "agent-model", Usage: "默认使用本机 Agent 配置的模型。此参数优先于 DWS_AGENT_MODEL。Gemini API 需要具体模型名，可设置 GEMINI_MODEL 或本机 settings.json 的 model.name", Trim: true},
 			{Name: "agent-timeout", Kind: LeafInt, Usage: "单次任务超时秒数（0 表示不限制，仍受任务 deadlineMs 约束）"},
 			{Name: "agent-memory", Kind: LeafBool, Default: "true", Usage: "启用按会话持久化上下文以支持多轮续聊"},
-			{Name: "agent-permission-mode", Enum: []string{"ask", "bypass"}, Usage: "Agent 权限模式（ask 或 bypass）"},
+			{Name: "agent-permission-mode", Enum: []string{"ask", "auto", "bypass"}, Usage: "Agent 权限模式。ask 为受限模式。auto 在工作目录里直接做，超出范围的操作由 Agent 自带的审核决定，适用于 codex、claudecode、qoder、qoderwork。bypass 不做检查"},
 			{Name: "agent-approval-mode", Enum: []string{"ask", "yolo"}, Usage: "Agent 审批模式（ask 或 yolo）"},
 			{Name: "yolo", Kind: LeafBool, Usage: "显式启用 Agent 最高本地执行权限模式"},
 			{Name: daemonFlag, Kind: LeafBool, Usage: "在后台常驻：断线自动重连，macOS 登录后自动恢复。重复执行会用新参数替换原来的后台连接"},
@@ -416,6 +416,9 @@ func resolveRunnerChannel(cmd *cobra.Command) (string, error) {
 	return "", apperrors.NewValidation(fmt.Sprintf("未检测到受支持的本地 Agent，请通过 --channel 指定（可选：%s）", strings.Join(runnerSupportedChannels(), "|")))
 }
 
+// runnerAutoChannels can review risky steps themselves.
+var runnerAutoChannels = []string{"codex", "claudecode", "qoder", "qoderwork"}
+
 func parseRunnerAgentOptions(cmd *cobra.Command, channel string) (connectAgentOptions, error) {
 	var opts connectAgentOptions
 	var err error
@@ -425,7 +428,14 @@ func parseRunnerAgentOptions(cmd *cobra.Command, channel string) (connectAgentOp
 	case "agy":
 		opts, err = agyOptions(cmd)
 	default:
-		opts, err = connectAgentOptionsFromCommand(cmd)
+		if auto := devAppStringFlag(cmd, "agent-permission-mode") == "auto"; !auto {
+			opts, err = connectAgentOptionsFromCommand(cmd)
+		} else if !slices.Contains(runnerAutoChannels, channel) {
+			err = apperrors.NewValidation("--agent-permission-mode auto 仅适用于 " + strings.Join(runnerAutoChannels, "、"))
+		} else {
+			opts = readConnectAgentOptions(cmd, false)
+			opts.Auto = true
+		}
 	}
 	if err != nil {
 		return opts, apperrors.NormalizeValidation(err)
@@ -455,6 +465,8 @@ func parseRunnerAgentOptions(cmd *cobra.Command, channel string) (connectAgentOp
 		opts.CodexInitialPermissionMode = "paseo"
 	} else if opts.Yolo {
 		opts.CodexInitialPermissionMode = "bypass"
+	} else if opts.Auto {
+		opts.CodexInitialPermissionMode = "auto"
 	}
 	if channel == "custom" && opts.Command == "" {
 		return opts, apperrors.NewValidation("custom 渠道必须通过 --agent-cmd 或 DWS_AGENT_CMD 指定可执行命令")

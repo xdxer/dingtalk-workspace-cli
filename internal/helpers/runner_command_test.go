@@ -168,6 +168,7 @@ func TestCrossPlatformCoverageRunnerOrcaOptions(t *testing.T) {
 }
 
 func TestCrossPlatformCoverageRunnerDetectAndConnectValidation(t *testing.T) {
+	withoutDesktopAgents(t)
 	cfgDir := t.TempDir()
 	testseam.Swap(t, &runnerCurrentOwner, func() (*runnerIdentity, error) { return &runnerIdentity{selector: "corp:user", corpID: "corp"}, nil })
 	testseam.Swap(t, &runnerConfigDir, func() string { return cfgDir })

@@ -2,19 +2,31 @@
 
 ## 一键接入
 
-装好 dws 后，在要接入的电脑上执行：
+装好 dws，并且 Codex、Qoder 或 Claude Code 至少有一个已经登录。然后在要接入的电脑上执行：
 
 ```sh
 dws dev runner setup
 ```
 
-它会自动选择本机 Agent、连接小钉并留在后台、安装技能。装了 Orca 就接 Orca Bot，否则接检测到的第一个 Agent。没有登录会先引导登录，Orca 没打开会先打开它。只有一种情况需要你选：Orca 里有多个 Bot 时，选一个默认接收消息的。在脚本里用 `--orca-bot '<Bot 名>'` 指定，并加 `--yes`。
+也可以直接对 Codex 或 Qoder 说：“执行 `dws dev runner setup --yes`，把这台电脑接入小钉。”
+
+连上后，在小钉单聊里说“<节点名> 帮我看看当前目录有哪些文件”。节点名在命令的输出里。
+
+它替你做了这些决定：
+
+- **用哪个 Agent**：在 Agent 里执行就用这个 Agent。否则依次试 Codex、Claude Code、Qoder，先问一句，用第一个能回答的。只装了桌面版 Codex 也可以。指定用 `--channel qoder`。
+- **在哪里工作**：在项目目录里执行，就在这个项目里工作。在别处执行，用 `~/Xiaoding`。指定用 `--agent-workdir <目录>`，换目录时再执行一次并带上它。
+- **能做什么**：Agent 在工作目录里直接做。超出范围的操作由 Agent 自带的审核决定，不会停下来等人点确认。要更严或更宽，用下面的 `connect` 并指定 `--agent-permission-mode ask` 或 `bypass`。Qoder 在 `ask` 下只能聊天，不能读写文件。
+- **装了 Orca**：改为接 Orca Bot，没打开会先打开。有多个 Bot 时选一个默认接收消息的，在脚本里用 `--orca-bot '<Bot 名>'` 指定。
+
+没有登录钉钉会先引导登录。在脚本里执行加 `--yes`。Windows 上连接会占用当前窗口，关掉窗口就断开。
 
 **连接异常，或升级 dws 之后，再执行一次同一条命令。** 它沿用原来的节点和设置，不会多出一个节点。后台进程用的是连接时的 dws 版本，不重新执行就不会更新。
 
 | 提示 | 处理 |
 |---|---|
 | 还没有登录，或登录已失效 | `dws auth login`，选小钉所在的企业 |
+| Codex 或 Qoder 没有回答 | 在终端打开它，登录并确认能正常对话 |
 | 本机有多个登录身份 | 加 `--profile <corpId:userId>`，用 `dws profile list` 查看 |
 | 当前账号未开放 | 账号还没有开通，联系管理员 |
 | Orca 还没启用 Bots | 在 Orca 的 Settings › Bots 里打开并创建一个 Bot |
@@ -54,7 +66,7 @@ dws dev runner stop
 ```
 
 - 断网、休眠、Orca 没开时一直重试，间隔最长 60 秒，不会放弃。进程异常退出也会重新拉起。
-- macOS 重新登录后自动恢复，平时每 5 分钟检查一次，后台进程被结束也会重新拉起。配置在 `~/Library/LaunchAgents/com.dingtalk.dws.runner.<bindingId>.plist`，里面只有 `PATH` 和 Runner 自己的参数，没有登录凭证。`--daemon` 因此不接受 `--client-secret` 和带账号密码的 `--proxy`，代理环境变量也不会保留。Windows 不支持 `--daemon`，Linux 重启后需要再执行一次。
+- macOS 重新登录后自动恢复，平时每 5 分钟检查一次，后台进程被结束也会重新拉起。配置在 `~/Library/LaunchAgents/com.dingtalk.dws.runner.<bindingId>.plist`，里面只有 `PATH`、代理地址和 Runner 自己的参数，没有登录凭证。`--daemon` 因此不接受 `--client-secret` 和带账号密码的 `--proxy`，带账号密码的代理环境变量也不会保留。Windows 不支持 `--daemon`，Linux 重启后需要再执行一次。
 - 重复执行会用新参数替换原来的后台连接。升级 dws 后也这样做。同一个节点如果还有前台窗口在跑，请先按 `Ctrl+C` 停掉。
 - `status` 里 `connected` 是已连接，`reconnecting` 是正在重连，原因在 `lastError`。
 - 不再使用时，在这台电脑执行 `dws dev runner stop`，或用 `dws dev runner unbind` 同时释放云端名额。只在小钉里或别的电脑上解绑，后台连接会重新连上。

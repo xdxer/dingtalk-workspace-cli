@@ -246,6 +246,8 @@ func runnerDaemonGuide(state, notify string, binding runnerBinding) string {
 	}
 	if state == "connected" && binding.Options.OrcaBot != "" {
 		b.WriteString("在小钉单聊里试一句：让我所有 Bots 报道一下\n")
+	} else if state == "connected" {
+		fmt.Fprintf(&b, "在小钉单聊里试一句：%s 帮我看看当前目录有哪些文件\n", binding.Name)
 	}
 	if notify == "off" {
 		b.WriteString("主动通知还没开通：Bot 等你拍板时，暂时不会推到小钉。\n")
@@ -293,6 +295,13 @@ func runnerDaemonEnv(key string, binding runnerBinding) [][2]string {
 		orcaBotsLocalEnableEnv, orcaAgentEnv, "DWS_AGENT_MODEL", "DWS_AGENT_PERMISSION_MODE", "DWS_AGENT_APPROVAL_MODE",
 	} {
 		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			env = append(env, [2]string{name, v})
+		}
+	}
+	// Many Agents reach their model only through a local proxy. One with a
+	// password stays out of the autostart file.
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"} {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" && !strings.Contains(v, "@") {
 			env = append(env, [2]string{name, v})
 		}
 	}
