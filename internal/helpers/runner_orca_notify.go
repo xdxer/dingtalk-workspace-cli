@@ -181,8 +181,9 @@ type orcaBotItemEventRecord struct {
 		Kind string `json:"kind"`
 	} `json:"actor"`
 	Data struct {
-		To   string `json:"to"`
-		Text string `json:"text"`
+		To      string `json:"to"`
+		Text    string `json:"text"`
+		Answers string `json:"answers"` // event ID of the question
 	} `json:"data"`
 }
 
@@ -299,6 +300,7 @@ type orcaNotifyLedgerState struct {
 	PausedBots            map[string]bool                   `json:"pausedBots,omitempty"`
 	Pending               map[string]*orcaNotifyPendingItem `json:"pending,omitempty"`
 	LateAnswers           map[string]*orcaLateAnswer        `json:"lateAnswers,omitempty"`
+	OpenCards             map[string]*orcaOpenCard          `json:"openCards,omitempty"`
 }
 
 func newOrcaNotifyLedgerState() *orcaNotifyLedgerState {
@@ -309,6 +311,7 @@ func newOrcaNotifyLedgerState() *orcaNotifyLedgerState {
 		PausedBots:  make(map[string]bool),
 		Pending:     make(map[string]*orcaNotifyPendingItem),
 		LateAnswers: make(map[string]*orcaLateAnswer),
+		OpenCards:   make(map[string]*orcaOpenCard),
 	}
 }
 
@@ -340,6 +343,9 @@ func loadOrcaNotifyLedger(path string) *orcaNotifyLedgerState {
 	}
 	if loaded.LateAnswers == nil {
 		loaded.LateAnswers = make(map[string]*orcaLateAnswer)
+	}
+	if loaded.OpenCards == nil {
+		loaded.OpenCards = make(map[string]*orcaOpenCard)
 	}
 	return &loaded
 }
@@ -1437,16 +1443,11 @@ func (f *orcaForwarder) dropReopenedItems(ctx context.Context, ledger *orcaNotif
 			continue
 		}
 		uid, _, _ := strings.Cut(strings.TrimPrefix(id, "item:"), ":done:")
-		callCtx, cancel := context.WithTimeout(ctx, orcaNotifyCallTimeout)
-		res := f.call(callCtx, []string{"bot", "item", "show", uid})
-		cancel()
-		var out struct {
-			Item orcaBotItemRecord `json:"item"`
-		}
-		if !res.parsed || !res.env.OK || json.Unmarshal(res.env.Result, &out) != nil || out.Item.UID != uid {
+		item, _, ok := f.showBotItem(ctx, uid)
+		if !ok {
 			continue
 		}
-		if doneItemNotifyEventID(out.Item) != id {
+		if doneItemNotifyEventID(item) != id {
 			ledger.SeenEvents[id] = nowMs
 			delete(ledger.Pending, id)
 			dropped = true
@@ -2061,6 +2062,9 @@ func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaF
 		dirty = true
 	}
 	if complete {
+		if w.queueSettledCards(ctx, f, ledger, activeEvents, nowMs) {
+			dirty = true
+		}
 		for id, item := range ledger.Pending {
 			if item != nil && (item.Request.Kind == runnerNotifyKindNeedsYou || item.Request.Kind == runnerNotifyKindAutomationWaiting) && !activeEvents[id] {
 				ledger.SeenEvents[id] = nowMs
@@ -2130,6 +2134,9 @@ func (w *runnerWorker) runOrcaProactiveNotifyCycle(ctx context.Context, f *orcaF
 		_, err := w.client.NotifyOwner(callCtx, item.Request)
 		cancel()
 		if err == nil {
+			if sentAsChoiceCard(item.Request) {
+				ledger.OpenCards[id] = &orcaOpenCard{BotID: item.Request.BotID, SentMs: nowMs}
+			}
 			ledger.SeenEvents[id] = nowMs
 			delete(ledger.Pending, id)
 			w.persistOrcaNotifyLedger(ledgerPath, ledger)

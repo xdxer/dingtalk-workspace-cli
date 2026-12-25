@@ -247,6 +247,7 @@ type runnerWorker struct {
 	proactiveNotifyUnsupported atomic.Bool // sticky if gateway lacks local_runner_notify tool
 	notifyStatePrinted         atomic.Bool
 	notifyScanIncomplete       bool // only the notify loop uses it
+	hbTicker                   *time.Ticker
 	botsMu                     sync.RWMutex
 	botsPayload                string
 	botsContentKey             string
@@ -500,6 +501,7 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	}
 	hbTicker := time.NewTicker(heartbeatEvery)
 	defer hbTicker.Stop()
+	w.hbTicker = hbTicker
 
 	if f, isOrca := w.fwd.(*orcaForwarder); isOrca && f.localRunner && orcaBotLocalEnabled() {
 		w.startOrcaBotsDiscoveryLoop(ctx, f)
@@ -870,11 +872,26 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 	if proactiveEnabled, known := effectiveProactiveNotifyEnabled(resp.ProactiveNotifyEnabled, resp.ConfigJSON); known {
 		w.setServerProactiveNotifyEnabled(proactiveEnabled)
 	}
+	if every := configuredHeartbeatEvery(resp.ConfigJSON); every > 0 && w.hbTicker != nil {
+		w.hbTicker.Reset(every)
+	}
 	w.startCompletionReplay(ctx)
 	if resp.HasPendingTasks {
 		w.enqueueWakeup(runnerWakeup{DrainAll: true})
 	}
 	return nil
+}
+
+// configuredHeartbeatEvery is the interval that a heartbeat answer asks for, so
+// that the server can change it without a reconnect. Zero keeps the current one.
+func configuredHeartbeatEvery(configJSON string) time.Duration {
+	var cfg struct {
+		Seconds int `json:"heartbeatIntervalSeconds"`
+	}
+	if json.Unmarshal([]byte(configJSON), &cfg) != nil || cfg.Seconds <= 0 {
+		return 0
+	}
+	return time.Duration(min(max(cfg.Seconds, 5), 300)) * time.Second
 }
 
 func (w *runnerWorker) handleWakeup(ctx context.Context, wake runnerWakeup) error {

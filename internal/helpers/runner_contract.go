@@ -73,6 +73,8 @@ const (
 	runnerNotifyKindAutomationFailed    = "automation_failed"
 	runnerNotifyKindAutomationWaiting   = "automation_waiting"
 	runnerNotifyKindBotReport           = "bot_report"
+	// Sends no message. A server that does not know it refuses the request.
+	runnerNotifyKindNeedsYouSettled = "needs_you_settled"
 
 	runnerErrUnauthorized            = "UNAUTHORIZED"
 	runnerErrOrgForbidden            = "ORG_FORBIDDEN"
