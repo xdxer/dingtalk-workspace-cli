@@ -39,15 +39,16 @@ const (
 	xiaodingRunnerServerID = "xiaoding-runner"
 	xiaodingRunnerTarget   = "xiaoding"
 
-	runnerProtocolVersion   = "xiaoding.runner/v2"
-	runnerVersionDefault    = "0.1.0"
-	runnerDefaultHeartbeat  = 25 * time.Second
-	runnerDefaultEventPoll  = 3 * time.Second
-	runnerUnregisterTimeout = 5 * time.Second
-	runnerReadyTimeout      = 45 * time.Second
-	runnerClaimWaitMaxMS    = 2000
-	runnerMaxEventTextBytes = 12 * 1024
-	runnerMaxOutputBytes    = 64*1024 - 128
+	runnerProtocolVersion     = "xiaoding.runner/v2"
+	runnerVersionDefault      = "0.1.0"
+	runnerDefaultHeartbeat    = 25 * time.Second
+	runnerHeartbeatRetryEvery = 10 * time.Second // after one got no answer
+	runnerDefaultEventPoll    = 3 * time.Second
+	runnerUnregisterTimeout   = 5 * time.Second
+	runnerReadyTimeout        = 45 * time.Second
+	runnerClaimWaitMaxMS      = 2000
+	runnerMaxEventTextBytes   = 12 * 1024
+	runnerMaxOutputBytes      = 64*1024 - 128
 
 	runnerOpELTaskV1         = "el.task.v1"
 	runnerOpELOrcaBotV1      = "el.orca_bot.v1"

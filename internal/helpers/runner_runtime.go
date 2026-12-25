@@ -248,6 +248,7 @@ type runnerWorker struct {
 	notifyStatePrinted         atomic.Bool
 	notifyScanIncomplete       bool // only the notify loop uses it
 	hbTicker                   *time.Ticker
+	hbEvery                    time.Duration
 	botsMu                     sync.RWMutex
 	botsPayload                string
 	botsContentKey             string
@@ -501,7 +502,7 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	}
 	hbTicker := time.NewTicker(heartbeatEvery)
 	defer hbTicker.Stop()
-	w.hbTicker = hbTicker
+	w.hbTicker, w.hbEvery = hbTicker, heartbeatEvery
 
 	if f, isOrca := w.fwd.(*orcaForwarder); isOrca && f.localRunner && orcaBotLocalEnabled() {
 		w.startOrcaBotsDiscoveryLoop(ctx, f)
@@ -861,6 +862,10 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 		if isRunnerTerminalRPCError(err) {
 			return err
 		}
+		// Waiting a whole interval would show a working computer as offline.
+		if w.hbTicker != nil {
+			w.hbTicker.Reset(min(w.hbEvery, runnerHeartbeatRetryEvery))
+		}
 		return nil
 	}
 	if resp.Revoked {
@@ -872,8 +877,11 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 	if proactiveEnabled, known := effectiveProactiveNotifyEnabled(resp.ProactiveNotifyEnabled, resp.ConfigJSON); known {
 		w.setServerProactiveNotifyEnabled(proactiveEnabled)
 	}
-	if every := configuredHeartbeatEvery(resp.ConfigJSON); every > 0 && w.hbTicker != nil {
-		w.hbTicker.Reset(every)
+	if every := configuredHeartbeatEvery(resp.ConfigJSON); every > 0 {
+		w.hbEvery = every
+	}
+	if w.hbTicker != nil {
+		w.hbTicker.Reset(w.hbEvery)
 	}
 	w.startCompletionReplay(ctx)
 	if resp.HasPendingTasks {

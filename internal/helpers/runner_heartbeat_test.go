@@ -15,6 +15,7 @@ package helpers
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -38,7 +39,8 @@ func TestCrossPlatformCoverageHeartbeatPaceFollowsServer(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				bridge := &fakeRunnerBridge{hbResp: runnerHeartbeatData{Online: true, ConfigJSON: tc.config}}
 				w := &runnerWorker{client: bridge, fwd: &fakeRunnerProgressForwarder{}, binding: runnerBinding{BindingID: "b"}}
-				w.hbTicker = time.NewTicker(25 * time.Second)
+				w.hbEvery = 25 * time.Second
+				w.hbTicker = time.NewTicker(w.hbEvery)
 				defer w.hbTicker.Stop()
 				if err := w.sendHeartbeat(context.Background(), 1, nil, nil); err != nil {
 					t.Fatal(err)
@@ -51,4 +53,26 @@ func TestCrossPlatformCoverageHeartbeatPaceFollowsServer(t *testing.T) {
 			})
 		})
 	}
+}
+
+// One lost heartbeat, as when the server restarts, is made up for soon.
+func TestCrossPlatformCoverageHeartbeatRetriesSoon(t *testing.T) {
+	t.Setenv("DWS_CONFIG_DIR", t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		bridge := &fakeRunnerBridge{hbErr: errors.New("server is restarting")}
+		w := &runnerWorker{client: bridge, fwd: &fakeRunnerProgressForwarder{}, binding: runnerBinding{BindingID: "b"}, hbEvery: 2 * time.Minute}
+		w.hbTicker = time.NewTicker(w.hbEvery)
+		defer w.hbTicker.Stop()
+		for _, want := range []time.Duration{runnerHeartbeatRetryEvery, 2 * time.Minute} {
+			if err := w.sendHeartbeat(context.Background(), 1, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			sent := time.Now()
+			<-w.hbTicker.C
+			if got := time.Since(sent); got != want {
+				t.Fatalf("next heartbeat after %v, want %v", got, want)
+			}
+			bridge.hbErr = nil
+		}
+	})
 }
