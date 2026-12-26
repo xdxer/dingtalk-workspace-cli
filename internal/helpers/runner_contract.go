@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -589,6 +590,15 @@ func resolveDefaultRunnerBinding(ctx context.Context, identity *runnerIdentity, 
 func runnerScopeHash(key string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(key)))
 	return fmt.Sprintf("%x", sum[:16])
+}
+
+// reportedTags adds which computer this is, so that the agents connected on it
+// show up as one. The cloud only gets a digest of the device ID.
+func (b runnerBinding) reportedTags() []string {
+	if b.DeviceID == "" {
+		return b.Tags
+	}
+	return append(slices.Clone(b.Tags), "host:"+runnerScopeHash("host\x00" + b.DeviceID)[:16])
 }
 
 // runnerPersonalStreamSourceID derives a stable per-device personal stream

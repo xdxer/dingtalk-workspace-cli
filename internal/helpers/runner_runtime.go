@@ -461,7 +461,7 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 		Location:        binding.Location,
 		WorkspaceName:   sanitizeRunnerWorkspaceName(binding.Options.WorkDir),
 		Operations:      w.effectiveOperations(ops),
-		Tags:            binding.Tags,
+		Tags:            binding.reportedTags(),
 		Capabilities:    w.effectiveCapabilities(caps),
 		MaxConcurrency:  maxConc,
 	}
@@ -818,7 +818,7 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 		RunnerVersion:  runnerVersionDefault,
 		ActiveTasks:    int(w.activeTasks.Load()),
 		MaxConcurrency: maxConc,
-		Tags:           w.binding.Tags,
+		Tags:           w.binding.reportedTags(),
 		Capabilities:   w.effectiveCapabilities(caps),
 		Operations:     w.effectiveOperations(ops),
 		BotsJSON:       w.cachedBotsPayload(),
