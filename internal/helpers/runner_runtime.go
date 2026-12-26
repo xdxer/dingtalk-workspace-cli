@@ -167,6 +167,7 @@ var (
 		case *orcaForwarder:
 			f.localRunner = true
 			sessionPath := orcaSessionStorePath("runner-" + runnerScopeHash(scope))
+			f.ownerChats = newOpencodeSessions(orcaOwnerChatsPath(sessionPath))
 			if f.bot != "" {
 				if _, err := f.resolveBotHomeChatID(ctx, f.bot); err != nil {
 					return nil, err
@@ -262,6 +263,7 @@ type runnerWorker struct {
 	delivering                 runnerKeyLocks
 	issued                     map[string]string // protected by the forwarder session mutex
 	asks                       orcaAsks
+	work                       runnerWorkList
 	deliveryCtx                context.Context
 	wg                         sync.WaitGroup
 }
@@ -823,6 +825,8 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 		Operations:     w.effectiveOperations(ops),
 		BotsJSON:       w.cachedBotsPayload(),
 	}
+	var told []runnerWork
+	hbReq.ExtJSON, told = w.workPayload()
 	resp, err := w.client.Heartbeat(ctx, hbReq)
 	if err != nil && hbReq.BotsJSON != "" && isRunnerBotsJSONUnsupportedErr(err) {
 		w.disableUnsupportedBots()
@@ -848,6 +852,7 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 		return &runnerRPCError{Tool: runnerToolHeartbeat, Code: runnerErrRunnerRevoked, Message: "runner revoked"}
 	}
 	w.binding.Health.onConnected()
+	w.workSent(told)
 	w.setServerBotsEnabled(resp.OrcaBotsEnabled)
 	if proactiveEnabled, known := effectiveProactiveNotifyEnabled(resp.ProactiveNotifyEnabled, resp.ConfigJSON); known {
 		w.setServerProactiveNotifyEnabled(proactiveEnabled)
@@ -856,7 +861,11 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 		w.hbEvery = every
 	}
 	if w.hbTicker != nil {
-		w.hbTicker.Reset(w.hbEvery)
+		every := w.hbEvery
+		if w.hasWork() {
+			every = min(every, runnerWorkHeartbeatEvery)
+		}
+		w.hbTicker.Reset(every)
 	}
 	w.startCompletionReplay(ctx)
 	if resp.HasPendingTasks {
@@ -1245,7 +1254,24 @@ func (w *runnerWorker) executeTask(parent context.Context, task runnerClaimedTas
 		lastProgressSent time.Time
 		lastAnswerSent   string
 	)
+	w.setWork(task.TaskID, runnerWorkRunning, "")
+	workGoesOn := false
+	defer func() {
+		if !workGoesOn {
+			w.setWork(task.TaskID, runnerWorkDone, "")
+		}
+	}()
 	emitProgress := func(p agentProgress) {
+		switch p.Kind {
+		case "orca_phase":
+			state := runnerWorkRunning
+			if strings.HasPrefix(p.Status, "waiting_") {
+				state = runnerWorkWaiting
+			}
+			w.setWork(task.TaskID, state, "")
+		case "progress":
+			w.setWork(task.TaskID, runnerWorkRunning, p.Text)
+		}
 		switch p.Kind {
 		case "orca_phase":
 			syncTaskEvent(runnerEventKindPhase, p.Status, p.Text, "", p.Text)
@@ -1302,6 +1328,7 @@ func (w *runnerWorker) executeTask(parent context.Context, task runnerClaimedTas
 		}
 	}
 	reply, id, execErr := w.forwardTurn(taskCtx, convKey, resumeID, task, emitProgress)
+	workGoesOn = execErr == nil && w.awaitsAnswer(task.TaskID)
 	close(pollStop)
 	<-pollDone
 	meta.ExternalSessionID = id
@@ -1563,7 +1590,7 @@ func (w *runnerWorker) forwardBotTurn(
 		return "", "", errRunnerResumeStrictFailed
 	}
 	if route.Mail {
-		return w.deliverToBot(ctx, f, key, resumeID, route, prompt)
+		return w.deliverToBot(ctx, f, task.TaskID, key, resumeID, route, prompt)
 	}
 	lockKey := "bot:" + route.BotID
 	release, err := w.turns.acquire(ctx, lockKey)
@@ -1578,7 +1605,7 @@ func (w *runnerWorker) forwardBotTurn(
 		return "", "", err
 	}
 
-	reply, actualChatID, err := w.askBotAndWait(ctx, f, route.BotID, route.SessionTitle, resumeChatID, prompt, emit)
+	reply, actualChatID, err := w.askBotAndWait(ctx, f, task.TaskID, route.BotID, route.SessionTitle, resumeChatID, prompt, emit)
 	if err != nil {
 		// Never return or remember an unconfirmed session ID on failure; Runtime
 		// remains the single authority for session continuity and failed recovery.
@@ -1653,7 +1680,7 @@ func (w *runnerWorker) forwardDefaultBotTask(
 		}
 	}
 
-	reply, actualChatID, err := w.askBotAndWait(ctx, f, f.bot, "", resumeChatID, prompt, emit)
+	reply, actualChatID, err := w.askBotAndWait(ctx, f, task.TaskID, f.bot, "", resumeChatID, prompt, emit)
 	if err != nil {
 		return "", "", err
 	}

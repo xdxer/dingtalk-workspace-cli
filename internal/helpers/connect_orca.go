@@ -167,6 +167,8 @@ type orcaForwarder struct {
 	model              string
 	privateDiagnostics bool
 	sessions           *opencodeSessions // convID→orca session id; nil = stateless
+	ownerChats         *opencodeSessions // Bot→the chat for the owner's messages
+	ownerChatMu        sync.Mutex
 	launchMu           sync.Mutex
 }
 

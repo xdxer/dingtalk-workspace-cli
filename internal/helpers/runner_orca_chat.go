@@ -37,7 +37,7 @@ const (
 	orcaAskMatchRunes = 120
 	orcaAskReadTries  = 3
 
-	orcaAskNote = "> 来自千问小钉 · 先说结论，五句以内 · 以后要通知用 `dws event send-local`"
+	orcaAskNote = "> 来自千问小钉 · 每步先说在做什么，12 字内 · 最后先说结论，五句内 · 以后要通知用 `dws event send-local`"
 )
 
 var (
@@ -51,6 +51,7 @@ var (
 // orcaAsk is one message from the owner to a Bot.
 type orcaAsk struct {
 	RequestID string `json:"requestId"`
+	TaskID    string `json:"taskId,omitempty"`
 	BotID     string `json:"botId"`
 	BotName   string `json:"botName"`
 	Chat      string `json:"chat"`
@@ -120,15 +121,21 @@ func (w *runnerWorker) recentAsks() (list []orcaAsk) {
 	return slices.DeleteFunc(list, func(a orcaAsk) bool { return a.SentMs < oldest })
 }
 
-// askBot says something in a Bot's chat, its Home unless another is given. A
-// busy Bot hears it during its turn.
+// awaitsAnswer reports whether a task is over but its answer is still to come.
+func (w *runnerWorker) awaitsAnswer(taskID string) bool {
+	return slices.ContainsFunc(w.recentAsks(), func(a orcaAsk) bool { return a.TaskID == taskID && a.DoneMs == 0 })
+}
+
+// askBot says something in a Bot's chat, the one for the owner's messages from
+// DingTalk unless another is given. A busy Bot hears it during its turn.
 func (f *orcaForwarder) askBot(ctx context.Context, botID, title, chat, prompt string) (orcaAsk, error) {
 	bot, err := f.lookupLocalBot(ctx, botID)
 	if err != nil {
 		return orcaAsk{}, err
 	}
-	if chat == "" {
-		if chat, err = f.resolveBotHomeChatID(ctx, botID); err != nil {
+	own := chat == ""
+	if own {
+		if chat, err = f.ownerChat(ctx, botID); err != nil {
 			return orcaAsk{}, err
 		}
 	}
@@ -138,6 +145,13 @@ func (f *orcaForwarder) askBot(ctx context.Context, botID, title, chat, prompt s
 	}
 	ask := orcaAsk{BotID: botID, BotName: bot.Name, Chat: chat, Title: title, Text: askMatchText(text), SentMs: runnerNow().UnixMilli()}
 	ask.RequestID, _, err = f.send(ctx, chat, text, "--now")
+	if own && errors.Is(err, errOrcaSessionMissing) {
+		// Orca closes quiet chats. Nothing was sent, so this one opens again.
+		if ask.Chat, err = f.reopenOwnerChat(ctx, botID, chat); err != nil {
+			return orcaAsk{}, err
+		}
+		ask.RequestID, _, err = f.send(ctx, ask.Chat, text, "--now")
+	}
 	if errors.Is(err, errOrcaSessionMissing) {
 		err = &orcaTurnError{Code: orcaCodeBotChatClosed, Detail: "原 Orca Bot 会话已不存在，本轮未发送"}
 	}
@@ -153,6 +167,7 @@ type orcaAskState struct {
 	Done      bool
 	BlockedOn string // Orca waits for a person
 	Queued    bool
+	Step      string // what the Bot said before its latest action
 	Text      string
 	Failure   *orcaTurnError
 }
@@ -176,7 +191,13 @@ func (f *orcaForwarder) checkAsk(ctx context.Context, ask orcaAsk, wait time.Dur
 	state := orcaAskState{Done: true}
 	switch turn.Status {
 	case "timed_out":
-		return orcaAskState{BlockedOn: turn.BlockedOn, Queued: turn.Stage == "queued" || turn.Stage == "turn_queued"}, nil
+		state = orcaAskState{BlockedOn: turn.BlockedOn, Queued: turn.Stage == "queued" || turn.Stage == "turn_queued"}
+		if state.BlockedOn == "" && !state.Queued && ask.TaskID != "" {
+			if chat, err := f.history(ctx, ask.Chat, true); err == nil {
+				state.Step = chat.step()
+			}
+		}
+		return state, nil
 	case "refused":
 		state.Failure = &orcaTurnError{Code: orcaCodeTurnRefused, Submitted: true, Detail: "Orca Bot 没有接受这条消息"}
 		return state, nil
@@ -196,6 +217,23 @@ func (f *orcaForwarder) checkAsk(ctx context.Context, ask orcaAsk, wait time.Dur
 	}
 	state.Text, state.Done = chat.answerTo(ask.Text, later, turn.Turn == "shared")
 	return state, nil
+}
+
+// step returns what the Bot said it is doing. Words with no action after them
+// may already be the answer.
+func (h orcaHistory) step() string {
+	step, said := "", ""
+	for _, e := range h.Entries {
+		switch text := strings.TrimSpace(e.Text); {
+		case e.Kind == "tool":
+			step = said
+		case e.Kind == "message" && strings.EqualFold(e.Role, "user"):
+			step, said = "", ""
+		case e.Kind == "message" && !isOrcaNoReplyText(text):
+			said = text
+		}
+	}
+	return step
 }
 
 // answerTo returns what the Bot said last about a message, and whether that turn
@@ -243,7 +281,7 @@ func orcaLastWords(turn []orcaEntry) string {
 }
 
 // deliverToBot hands the owner's words to a Bot and does not wait for the answer.
-func (w *runnerWorker) deliverToBot(ctx context.Context, f *orcaForwarder, key, resumeID string, route *runnerOrcaBotRoute, prompt string) (string, string, error) {
+func (w *runnerWorker) deliverToBot(ctx context.Context, f *orcaForwarder, taskID, key, resumeID string, route *runnerOrcaBotRoute, prompt string) (string, string, error) {
 	chat, err := w.issuedBotChat(f, runnerSessions(w.fwd, key), route.BotID, resumeID)
 	if err != nil {
 		return "", "", err
@@ -257,6 +295,7 @@ func (w *runnerWorker) deliverToBot(ctx context.Context, f *orcaForwarder, key, 
 		}
 		return "", "", err
 	}
+	ask.TaskID = taskID
 	w.rememberAsk(ask)
 	// The words are out. Without a session the owner only cannot quote this one.
 	sessionID, err := w.registerProactiveBotChatSession(route.BotID, ask.Chat)
@@ -272,13 +311,14 @@ func orcaMaySubmitted(err error) bool {
 }
 
 // askBotAndWait serves a task that ends with the Bot's answer.
-func (w *runnerWorker) askBotAndWait(ctx context.Context, f *orcaForwarder, botID, title, chat, prompt string, emit func(agentProgress)) (string, string, error) {
+func (w *runnerWorker) askBotAndWait(ctx context.Context, f *orcaForwarder, taskID, botID, title, chat, prompt string, emit func(agentProgress)) (string, string, error) {
 	ctx, cancel := applyTimeout(ctx, f.timeout)
 	defer cancel()
 	ask, err := f.askBot(ctx, botID, title, chat, prompt)
 	if err != nil {
 		return "", "", err
 	}
+	ask.TaskID = taskID
 	w.rememberAsk(ask)
 	text, err := w.waitForBot(ctx, f, ask, emit)
 	return text, ask.Chat, err
@@ -318,6 +358,7 @@ func (w *runnerWorker) waitForBot(ctx context.Context, f *orcaForwarder, ask orc
 			emit(agentProgress{Kind: "orca_phase", Status: now, Text: text})
 			phase = now
 		}
+		w.setWork(ask.TaskID, state.work(), state.Step)
 		deadline, limited := ctx.Deadline()
 		if limited && state.BlockedOn == "" && w.notifiesOwner() && time.Until(deadline) < orcaAskHandOffMargin {
 			w.updateAsk(ask.RequestID, func(a *orcaAsk) { a.DoneMs = 0 })
@@ -329,6 +370,16 @@ func (w *runnerWorker) waitForBot(ctx context.Context, f *orcaForwarder, ask orc
 		case <-time.After(orcaAskTick / 3):
 		}
 	}
+}
+
+func (s orcaAskState) work() string {
+	switch {
+	case s.Done:
+		return runnerWorkDone
+	case s.BlockedOn != "":
+		return runnerWorkWaiting
+	}
+	return runnerWorkRunning
 }
 
 func orcaAskPhase(state orcaAskState) (phase, text string) {
@@ -408,6 +459,7 @@ func (w *runnerWorker) forwardBotAnswers(ctx context.Context, f *orcaForwarder, 
 		if err != nil {
 			continue // Orca may be closed; its history stays
 		}
+		w.setWork(ask.TaskID, state.work(), state.Step)
 		if state.Done && state.Text == "" && state.Failure == nil {
 			if loop.empty[ask.RequestID]++; loop.empty[ask.RequestID] <= orcaAskReadTries {
 				loop.next[ask.RequestID] = now

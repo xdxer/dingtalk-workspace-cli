@@ -27,7 +27,7 @@ import (
 
 const (
 	orcaTestBots = `{"bots":[{"id":"b1","name":"B1"}]}`
-	orcaTestHome = `{"chats":[{"id":"c1","home":true}]}`
+	orcaTestHome = `{"chats":[{"id":"home","home":true},{"id":"c1","title":"your owner's agent: 小钉"}]}`
 )
 
 func orcaSaidUser(text string) string {
@@ -75,7 +75,7 @@ func TestCrossPlatformCoverageAskBotSpeaksInItsChat(t *testing.T) {
 	if _, err = f.askBot(ctx, "b1", "", "", "hi"); err == nil {
 		t.Fatal("Orca is not running")
 	}
-	f = scriptedOrca(t, orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", `{"chats":[]}`))
+	f = scriptedOrca(t, orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", `{"chats":[]}`), orcaFailure("worktree ps", "runtime_error"), orcaOK("bot chats --bot b1", `{"chats":[]}`))
 	if _, err = f.askBot(ctx, "b1", "", "", "hi"); err == nil {
 		t.Fatal("the Bot has no Home")
 	}
@@ -153,7 +153,7 @@ func (r *orcaNotifyRig) ask(text, request string) {
 }
 
 func (w *runnerWorker) forwardBotTurnWith(ctx context.Context, f *orcaForwarder, text string) (string, string, error) {
-	return w.deliverToBot(ctx, f, "k", "", &runnerOrcaBotRoute{Kind: "orca_bot", BotID: "b1", Mail: true}, text)
+	return w.deliverToBot(ctx, f, "t1", "k", "", &runnerOrcaBotRoute{Kind: "orca_bot", BotID: "b1", Mail: true}, text)
 }
 
 func (r *orcaNotifyRig) look(loop *orcaAnswerLoop, steps ...orcaStep) []runnerNotifyRequest {
@@ -175,7 +175,7 @@ func TestCrossPlatformCoverageAnswerReachesTheOwnerOnce(t *testing.T) {
 
 	r.ask("查一下", "r1")
 	sentAs := r.w.recentAsks()[0].Text
-	if n := r.look(loop, orcaWaitStep("r1", `{"status":"timed_out"}`)); len(n) != 0 {
+	if n := r.look(loop, orcaWaitStep("r1", `{"status":"timed_out"}`), orcaFailure("agent read", "runtime_error")); len(n) != 0 {
 		t.Fatalf("too early: %+v", n)
 	}
 	waiting := orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"question"}`)
@@ -257,13 +257,13 @@ func TestCrossPlatformCoverageAnswersOfABusyBot(t *testing.T) {
 func TestCrossPlatformCoverageDeliverToBotRefusals(t *testing.T) {
 	r := newOrcaNotifyRig(t)
 	route := &runnerOrcaBotRoute{Kind: "orca_bot", BotID: "b1", Mail: true}
-	if _, _, err := r.w.deliverToBot(t.Context(), &orcaForwarder{}, "k", "orca-bot:other:c1", route, "hi"); err == nil {
+	if _, _, err := r.w.deliverToBot(t.Context(), &orcaForwarder{}, "t1", "k", "orca-bot:other:c1", route, "hi"); err == nil {
 		t.Fatal("a session of another Bot")
 	}
 	late, cancel := context.WithTimeout(t.Context(), time.Hour)
 	defer cancel()
 	testseam.Swap(t, &orcaAskDeliverTimeout, time.Nanosecond)
-	_, _, err := r.w.deliverToBot(late, &orcaForwarder{bin: "gone"}, "k", "", route, "hi")
+	_, _, err := r.w.deliverToBot(late, &orcaForwarder{bin: "gone"}, "t1", "k", "", route, "hi")
 	requireOrcaError(t, err, orcaCodeUnavailable, false)
 	testseam.Swap(t, &orcaAskDeliverTimeout, time.Minute)
 
@@ -298,7 +298,7 @@ func TestCrossPlatformCoverageAskBotAndWait(t *testing.T) {
 		r = newOrcaNotifyRig(t)
 		f := scriptedOrca(t, append(start("r1"), steps...)...)
 		f.timeout = timeout
-		text, _, err = r.w.askBotAndWait(t.Context(), f, "b1", "", "", "hi", func(p agentProgress) { phases = append(phases, p.Status) })
+		text, _, err = r.w.askBotAndWait(t.Context(), f, "t1", "b1", "", "", "hi", func(p agentProgress) { phases = append(phases, p.Status) })
 		return r, text, phases, err
 	}
 	silent := []orcaStep{orcaWaitStep("r1", orcaTurnDone), orcaReadStep("c1", "done")}
@@ -306,7 +306,7 @@ func TestCrossPlatformCoverageAskBotAndWait(t *testing.T) {
 
 	t.Run("answered", func(t *testing.T) {
 		r, text, phases, err := run(t, 0,
-			orcaWaitStep("r1", `{"status":"timed_out","stage":"queued"}`), down, orcaWaitStep("r1", `{"status":"timed_out"}`),
+			orcaWaitStep("r1", `{"status":"timed_out","stage":"queued"}`), down, orcaWaitStep("r1", `{"status":"timed_out"}`), orcaReadStep("c1", "working"),
 			orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"permission"}`), orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"question"}`),
 			orcaWaitStep("r1", orcaTurnDone), orcaReadStep("c1", "done", orcaSaidBot("好了")))
 		if err != nil || text != "好了" || !slices.Equal(phases, []string{"queued", "running", "waiting_permission", "waiting_input"}) {
@@ -329,7 +329,7 @@ func TestCrossPlatformCoverageAskBotAndWait(t *testing.T) {
 		requireOrcaError(t, err, orcaCodeResultUnknown, true)
 	})
 	t.Run("long work is answered later", func(t *testing.T) {
-		r, text, _, err := run(t, 10*time.Second, orcaWaitStep("r1", `{"status":"timed_out"}`))
+		r, text, _, err := run(t, 10*time.Second, orcaWaitStep("r1", `{"status":"timed_out"}`), orcaReadStep("c1", "working"))
 		if err != nil || !strings.Contains(text, "有结果会直接发给你") {
 			t.Fatalf("%q, %v", text, err)
 		}
@@ -339,7 +339,7 @@ func TestCrossPlatformCoverageAskBotAndWait(t *testing.T) {
 	})
 	t.Run("not delivered", func(t *testing.T) {
 		r := newOrcaNotifyRig(t)
-		if _, _, err := r.w.askBotAndWait(t.Context(), scriptedOrca(t, orcaFailure("bot list", "runtime_unavailable")), "b1", "", "", "hi", nil); err == nil {
+		if _, _, err := r.w.askBotAndWait(t.Context(), scriptedOrca(t, orcaFailure("bot list", "runtime_unavailable")), "t1", "b1", "", "", "hi", nil); err == nil {
 			t.Fatal("Orca is not running")
 		}
 	})
