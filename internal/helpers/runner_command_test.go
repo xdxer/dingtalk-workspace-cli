@@ -131,7 +131,7 @@ func TestCrossPlatformCoverageRunnerOrcaOptions(t *testing.T) {
 	}
 	t.Setenv(orcaTerminalEnv, "")
 	t.Setenv(orcaBotsLocalEnableEnv, "0")
-	if caps := runnerChannelCapabilities("orca"); len(caps) != 1 || caps[0] != runnerCapCancel {
+	if caps := runnerChannelCapabilities("orca"); !slices.Equal(caps, []string{runnerCapCancel, runnerCapWork}) {
 		t.Fatalf("DWS_ORCA_BOTS=0 caps = %v", caps)
 	}
 	t.Setenv(orcaBotsLocalEnableEnv, "")

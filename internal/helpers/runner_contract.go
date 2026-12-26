@@ -55,6 +55,7 @@ const (
 	runnerOpELOrcaBotV1      = "el.orca_bot.v1"
 	runnerCapStreaming       = "streaming"
 	runnerCapCancel          = "cancel"
+	runnerCapWork            = "work" // heartbeats say what the node works on
 	runnerEventKindPhase     = "phase"
 	runnerEventKindDelta     = "delta"
 	runnerEventKindToolStart = "tool_start"
@@ -655,14 +656,14 @@ func runnerSupportedChannels() []string {
 func runnerChannelCapabilities(channel string) []string {
 	switch channel {
 	case "codex", "claudecode", "codebuddy", "workbuddy", "qoder", "qoderwork", "opencode", "opencode2", "paseo", "pi", "agy":
-		return []string{runnerCapStreaming, runnerCapCancel}
+		return []string{runnerCapStreaming, runnerCapCancel, runnerCapWork}
 	case "orca":
 		if orcaBotLocalEnabled() {
-			return []string{runnerCapCancel, runnerCapOrcaBots}
+			return []string{runnerCapCancel, runnerCapOrcaBots, runnerCapWork}
 		}
-		return []string{runnerCapCancel}
+		return []string{runnerCapCancel, runnerCapWork}
 	default:
-		return []string{runnerCapCancel}
+		return []string{runnerCapCancel, runnerCapWork}
 	}
 }
 

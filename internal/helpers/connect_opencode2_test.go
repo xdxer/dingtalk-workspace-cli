@@ -105,7 +105,7 @@ func TestCrossPlatformCoverageOpenCode2Wiring(t *testing.T) {
 		t.Setenv(k, "private")
 	}
 	v2 := agentSpecs["opencode2"]
-	if _, ok := connectChannels["opencode2"]; !ok || !slices.Contains(digitalEmployeeChannels(), "opencode2") || !slices.Contains(runnerSupportedChannels(), "opencode2") || !slices.Equal(runnerChannelCapabilities("opencode2"), []string{runnerCapStreaming, runnerCapCancel}) {
+	if _, ok := connectChannels["opencode2"]; !ok || !slices.Contains(digitalEmployeeChannels(), "opencode2") || !slices.Contains(runnerSupportedChannels(), "opencode2") || !slices.Equal(runnerChannelCapabilities("opencode2"), []string{runnerCapStreaming, runnerCapCancel, runnerCapWork}) {
 		t.Fatal("missing entry point")
 	}
 	if strings.Join(v2.install, " ") != "npm i -g @opencode/cli" || !strings.Contains(v2.hint, "@opencode/cli") || v2.modelFlag != "--model" || agentSpecs["opencode"].install[3] != "opencode-ai" {

@@ -737,7 +737,7 @@ func TestCrossPlatformCoverageRunnerOrcaBotsAdmissionGateAsyncDiscoveryAndFallba
 		if _, err := w.register(t.Context(), req); err != nil || len(client.registerReqs) != 2 || w.botsEnabled.Load() {
 			t.Fatalf("register retry: %v, %+v", err, client.registerReqs)
 		}
-		if retry := client.registerReqs[1]; !slices.Equal(retry.Operations, []string{runnerOpELTaskV1}) || !slices.Equal(retry.Capabilities, []string{runnerCapCancel}) {
+		if retry := client.registerReqs[1]; !slices.Equal(retry.Operations, []string{runnerOpELTaskV1}) || !slices.Equal(retry.Capabilities, []string{runnerCapCancel, runnerCapWork}) {
 			t.Fatalf("unexpected legacy request: %+v", retry)
 		}
 		if !isRunnerExtraFieldUnsupportedErr(errors.New("unknown field operations")) ||
