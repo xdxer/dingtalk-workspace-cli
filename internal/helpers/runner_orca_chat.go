@@ -37,7 +37,7 @@ const (
 	orcaAskMatchRunes = 120
 	orcaAskReadTries  = 3
 
-	orcaAskNote = "> 来自千问小钉 · 每步先说在做什么，12 字内 · 最后先说结论，五句内 · 以后要通知用 `dws event send-local`"
+	orcaAskNote = "> 来自千问小钉 · 每步先说在做什么，12 字内 · 最后先说结论，五句内 · 要问我就直接写，别弹选择题 · 以后要通知用 `dws event send-local`"
 )
 
 var (
