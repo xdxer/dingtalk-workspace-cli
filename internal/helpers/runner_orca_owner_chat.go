@@ -52,6 +52,27 @@ func (f *orcaForwarder) ownerChat(ctx context.Context, botID string) (string, er
 	return chat, nil
 }
 
+// freeOwnerChat leaves the owner's chat while a dialog is open in it. Only a
+// person in Orca can close that, and until then the chat hears nothing else.
+// The answer to the dialog still comes from the chat that was left.
+func (f *orcaForwarder) freeOwnerChat(ctx context.Context, botID, chat string) string {
+	f.ownerChatMu.Lock()
+	defer f.ownerChatMu.Unlock()
+	if f.ownerChats == nil || normalizeOrcaBotChatID(f.ownerChats.id(botID)) != chat {
+		return chat
+	}
+	history, err := f.history(ctx, chat, true)
+	if err != nil || len(history.Entries) == 0 || !history.Entries[len(history.Entries)-1].Pending {
+		return chat
+	}
+	fresh := f.createOwnerChat(ctx, botID)
+	if fresh == "" {
+		return chat
+	}
+	f.ownerChats.set(botID, fresh)
+	return fresh
+}
+
 // reopenOwnerChat brings back a chat that Orca has closed, or makes a new one.
 func (f *orcaForwarder) reopenOwnerChat(ctx context.Context, botID, chat string) (string, error) {
 	if res := f.botTerminalCall(ctx, "bot", "chats", "open", chat, "--bot", botID); res.runErr == nil && res.env.OK {

@@ -54,12 +54,26 @@ func TestCrossPlatformCoverageOwnerChat(t *testing.T) {
 	})
 	t.Run("closed by Orca", func(t *testing.T) {
 		gone := orcaFailure("agent send --id orca_session_id:c1", "agent_unknown")
+		unread := orcaFailure("agent read orca_session_id:c1", "agent_unknown")
 		open := "bot chats open c1 --bot b1"
-		f := scriptedOrca(t, orcaOK("bot list", orcaTestBots), list(orcaTestHome), gone, orcaOK(open, `{}`), orcaSendStep("c1", "r1"),
-			orcaOK("bot list", orcaTestBots), gone, orcaFailure(open, "runtime_error"), orcaFailure("bot chats --bot b1", "runtime_error"), ps, first, second, made, closed, orcaSendStep("new-1", "r2"))
+		f := scriptedOrca(t, orcaOK("bot list", orcaTestBots), list(orcaTestHome), unread, gone, orcaOK(open, `{}`), orcaSendStep("c1", "r1"),
+			orcaOK("bot list", orcaTestBots), unread, gone, orcaFailure(open, "runtime_error"), orcaFailure("bot chats --bot b1", "runtime_error"), ps, first, second, made, closed, orcaSendStep("new-1", "r2"))
 		for _, want := range []string{"c1", "new-1"} {
 			if ask, err := f.askBot(t.Context(), "b1", "", "", "hi"); err != nil || ask.Chat != want {
 				t.Fatalf("ask = %+v, %v", ask, err)
+			}
+		}
+	})
+	t.Run("a dialog blocks it", func(t *testing.T) {
+		bots, blocked := orcaOK("bot list", orcaTestBots), orcaReadStep("c1", "", orcaSaidUser("q"), `{"kind":"question","text":"选哪个","pending":true}`)
+		f := scriptedOrca(t, bots, list(orcaTestHome), orcaReadStep("c1", "", `{"kind":"question","text":"选哪个"}`), orcaSendStep("c1", "r1"),
+			bots, blocked, ps, orcaFailure("terminal create", "runtime_timeout"), orcaSendStep("c1", "r2"),
+			bots, blocked, ps, first, second, made, closed, orcaSendStep("new-1", "r3"),
+			bots, orcaReadStep("new-1", ""), orcaSendStep("new-1", "r4"),
+			bots, orcaSendStep("c1", "r5"))
+		for i, tc := range []struct{ chat, want string }{{"", "c1"}, {"", "c1"}, {"c1", "new-1"}, {"", "new-1"}, {"c1", "c1"}} {
+			if ask, err := f.askBot(t.Context(), "b1", "", tc.chat, "hi"); err != nil || ask.Chat != tc.want {
+				t.Fatalf("%d: ask = %+v, %v", i, ask, err)
 			}
 		}
 	})

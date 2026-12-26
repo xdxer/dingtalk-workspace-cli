@@ -140,6 +140,7 @@ func (f *orcaForwarder) askBot(ctx context.Context, botID, title, chat, prompt s
 			return orcaAsk{}, err
 		}
 	}
+	chat = f.freeOwnerChat(ctx, botID, chat)
 	text := prompt + "\n\n" + orcaAskNote
 	if title = sanitizeOrcaBotText(title, orcaNotifyChatTitleMaxRunes); title == "" {
 		title = sanitizeOrcaBotText(firstNonEmptyLine(prompt), orcaNotifyChatTitleMaxRunes)
@@ -499,7 +500,7 @@ func (w *runnerWorker) forwardBotAnswer(ctx context.Context, ask orcaAsk, state 
 	case !state.Done && (state.BlockedOn == "" || ask.Waiting):
 		return false
 	case !state.Done:
-		eventID, text = eventID+":waiting", "它在电脑上等你确认，要去 Orca 里它的“小钉”会话点一下，这里回复没用。"
+		eventID, text = eventID+":waiting", "它在电脑上等你确认，去 Orca 里点一下才会继续，这里回复没用。别的事照常交给它，不受影响。"
 		if state.Question != "" {
 			text = "**" + state.Question + "**\n\n" + text
 		}

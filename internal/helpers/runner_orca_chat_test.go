@@ -56,7 +56,7 @@ const (
 // The owner's words go into the Bot's own chat; no tab is opened for them.
 func TestCrossPlatformCoverageAskBotSpeaksInItsChat(t *testing.T) {
 	ctx := t.Context()
-	f := scriptedOrca(t, orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", orcaTestHome), orcaSendStep("c1", "r1"))
+	f := scriptedOrca(t, orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", orcaTestHome), orcaReadStep("c1", ""), orcaSendStep("c1", "r1"))
 	ask, err := f.askBot(ctx, "b1", "", "", "第一行\n第二行")
 	if err != nil || ask.RequestID != "r1" || ask.Chat != "c1" || ask.BotName != "B1" || ask.Title != "第一行" || !strings.HasPrefix(ask.Text, "第一行") {
 		t.Fatalf("ask = %+v, %v", ask, err)
@@ -145,7 +145,7 @@ func TestCrossPlatformCoverageCheckAsk(t *testing.T) {
 // ask sends words for the owner the way the server's task does.
 func (r *orcaNotifyRig) ask(text, request string) {
 	r.t.Helper()
-	f := scriptedOrca(r.t, orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", orcaTestHome), orcaSendStep("c1", request))
+	f := scriptedOrca(r.t, orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", orcaTestHome), orcaReadStep("c1", ""), orcaSendStep("c1", request))
 	got, session, err := r.w.forwardBotTurnWith(r.t.Context(), f, text)
 	if err != nil || got != orcaAskDelivered || session != "orca-bot:b1:c1" {
 		r.t.Fatalf("delivered = %q, %q, %v", got, session, err)
@@ -279,7 +279,7 @@ func TestCrossPlatformCoverageDeliverToBotRefusals(t *testing.T) {
 		return list
 	})
 	testseam.Swap(t, &connectSessionRename, func(string, string) error { return errors.New("disk full") })
-	f := scriptedOrca(t, orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", orcaTestHome), orcaSendStep("c1", "r1"))
+	f := scriptedOrca(t, orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", orcaTestHome), orcaReadStep("c1", ""), orcaSendStep("c1", "r1"))
 	if got, session, err := r.w.forwardBotTurnWith(t.Context(), f, "hi"); err != nil || got != orcaAskDelivered || session != "" {
 		t.Fatalf("delivered = %q, %q, %v", got, session, err)
 	}
@@ -292,7 +292,7 @@ func TestCrossPlatformCoverageDeliverToBotRefusals(t *testing.T) {
 func TestCrossPlatformCoverageAskBotAndWait(t *testing.T) {
 	testseam.Swap(t, &orcaAskTick, 3*time.Millisecond)
 	start := func(request string) []orcaStep {
-		return []orcaStep{orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", orcaTestHome), orcaSendStep("c1", request)}
+		return []orcaStep{orcaOK("bot list", orcaTestBots), orcaOK("bot chats --bot b1", orcaTestHome), orcaReadStep("c1", ""), orcaSendStep("c1", request)}
 	}
 	run := func(t *testing.T, timeout time.Duration, steps ...orcaStep) (r *orcaNotifyRig, text string, phases []string, err error) {
 		t.Helper()

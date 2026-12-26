@@ -657,6 +657,7 @@ type orcaEntry struct {
 	Text      string `json:"text"`
 	Name      string `json:"name"`
 	Shortened bool   `json:"shortened"`
+	Pending   bool   `json:"pending"` // a dialog that nobody has answered
 }
 
 type orcaHistory struct {
