@@ -122,7 +122,7 @@ func TestCrossPlatformCoverageHeartbeatCarriesTheWork(t *testing.T) {
 	if nudged() {
 		t.Fatal("a step came too soon")
 	}
-	r.look(loop, orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"question"}`))
+	r.look(loop, orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"question"}`), orcaReadStep("c1", "waiting"))
 	if !nudged() || !strings.Contains(beat(), `"state":"waiting"`) {
 		t.Fatal("the owner is needed")
 	}

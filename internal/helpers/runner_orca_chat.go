@@ -37,7 +37,7 @@ const (
 	orcaAskMatchRunes = 120
 	orcaAskReadTries  = 3
 
-	orcaAskNote = "> 来自千问小钉 · 每步先说在做什么，12 字内 · 最后先说结论，五句内 · 要问我就直接写，别弹选择题 · 以后要通知用 `dws event send-local`"
+	orcaAskNote = "> 来自千问小钉 · 每步先说在做什么，12 字内 · 最后先说结论，五句内 · 要我拍板走 Needs you，别弹选择题 · 以后要通知用 `dws event send-local`"
 )
 
 var (
@@ -166,6 +166,7 @@ func askMatchText(text string) string {
 type orcaAskState struct {
 	Done      bool
 	BlockedOn string // Orca waits for a person
+	Question  string // the dialog that the Bot opened
 	Queued    bool
 	Step      string // what the Bot said before its latest action
 	Text      string
@@ -192,9 +193,10 @@ func (f *orcaForwarder) checkAsk(ctx context.Context, ask orcaAsk, wait time.Dur
 	switch turn.Status {
 	case "timed_out":
 		state = orcaAskState{BlockedOn: turn.BlockedOn, Queued: turn.Stage == "queued" || turn.Stage == "turn_queued"}
-		if state.BlockedOn == "" && !state.Queued && ask.TaskID != "" {
+		asks := state.BlockedOn == "question" && !ask.Waiting
+		if ask.TaskID != "" && !state.Queued && (asks || state.BlockedOn == "") {
 			if chat, err := f.history(ctx, ask.Chat, true); err == nil {
-				state.Step = chat.step()
+				state.Step, state.Question = chat.step(), chat.question()
 			}
 		}
 		return state, nil
@@ -217,6 +219,17 @@ func (f *orcaForwarder) checkAsk(ctx context.Context, ask orcaAsk, wait time.Dur
 	}
 	state.Text, state.Done = chat.answerTo(ask.Text, later, turn.Turn == "shared")
 	return state, nil
+}
+
+// question returns the dialog that is open in the chat. Only Orca can answer it.
+func (h orcaHistory) question() string {
+	if len(h.Entries) == 0 {
+		return ""
+	}
+	if last := h.Entries[len(h.Entries)-1]; last.Kind == "question" {
+		return strings.TrimSpace(last.Text)
+	}
+	return ""
 }
 
 // step returns what the Bot said it is doing. Words with no action after them
@@ -480,7 +493,10 @@ func (w *runnerWorker) forwardBotAnswer(ctx context.Context, ask orcaAsk, state 
 	case !state.Done && (state.BlockedOn == "" || ask.Waiting):
 		return false
 	case !state.Done:
-		eventID, text = eventID+":waiting", "它在 Orca 里等你确认，你点过之后它才会接着做。"
+		eventID, text = eventID+":waiting", "它在电脑上等你确认，要去 Orca 里它的“小钉”会话点一下，这里回复没用。"
+		if state.Question != "" {
+			text = "**" + state.Question + "**\n\n" + text
+		}
 	case state.Failure != nil:
 		text = strings.TrimSpace(text + "\n\n它这一轮没有正常结束，这条可能没做完，去 Orca 里看一下。")
 	case text == "":

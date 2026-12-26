@@ -179,7 +179,8 @@ func TestCrossPlatformCoverageAnswerReachesTheOwnerOnce(t *testing.T) {
 		t.Fatalf("too early: %+v", n)
 	}
 	waiting := orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"question"}`)
-	if n := r.look(loop, waiting); len(n) != 1 || n[0].EventID != "ask:r1:waiting" {
+	dialog := orcaReadStep("c1", "waiting", orcaSaidUser(sentAs), `{"kind":"question","text":"发给谁？"}`)
+	if n := r.look(loop, waiting, dialog); len(n) != 1 || n[0].EventID != "ask:r1:waiting" || !strings.HasPrefix(n[0].Summary, "**发给谁？**") {
 		t.Fatalf("waiting = %+v", n)
 	}
 	if n := r.look(loop, waiting); len(n) != 0 {
@@ -307,7 +308,7 @@ func TestCrossPlatformCoverageAskBotAndWait(t *testing.T) {
 	t.Run("answered", func(t *testing.T) {
 		r, text, phases, err := run(t, 0,
 			orcaWaitStep("r1", `{"status":"timed_out","stage":"queued"}`), down, orcaWaitStep("r1", `{"status":"timed_out"}`), orcaReadStep("c1", "working"),
-			orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"permission"}`), orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"question"}`),
+			orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"permission"}`), orcaWaitStep("r1", `{"status":"timed_out","blockedOn":"question"}`), orcaReadStep("c1", "waiting"),
 			orcaWaitStep("r1", orcaTurnDone), orcaReadStep("c1", "done", orcaSaidBot("好了")))
 		if err != nil || text != "好了" || !slices.Equal(phases, []string{"queued", "running", "waiting_permission", "waiting_input"}) {
 			t.Fatalf("%q, %v, %v", text, phases, err)
