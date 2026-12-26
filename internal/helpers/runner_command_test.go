@@ -27,6 +27,7 @@ import (
 	apperrors "github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/errors"
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/testseam"
 	"github.com/spf13/cobra"
+	"slices"
 )
 
 func execRunnerCommandForTest(t *testing.T, args ...string) (string, error) {
