@@ -99,6 +99,9 @@ func TestCrossPlatformCoverageAnswerTo(t *testing.T) {
 		"still at work":                  {"working", []orcaEntry{user("q"), bot("先看看")}, 0, false, "先看看", false},
 		"a later turn is not the answer": {"working", []orcaEntry{user("q"), bot("a"), user("x"), bot("b")}, 0, false, "a", true},
 		"joined the turn of the next":    {"done", []orcaEntry{user("q"), user("x"), bot("一起答")}, 0, true, "一起答", true},
+		"spoken to during the work":      {"done", []orcaEntry{user("q"), bot("先看看"), tool, user("x"), bot("都好了")}, 0, true, "都好了", true},
+		"still at work after that":       {"working", []orcaEntry{user("q"), bot("先看看"), tool, user("x"), bot("再看看"), tool}, 0, true, "再看看", false},
+		"answered before the next":       {"done", []orcaEntry{user("q"), tool, bot("a"), user("x"), bot("b")}, 0, true, "a", true},
 		"alone, and silent":              {"done", []orcaEntry{user("q"), user("x"), bot("b")}, 0, false, "", true},
 		"the same words said twice":      {"done", []orcaEntry{user("q"), bot("一"), user("q"), bot("二")}, 1, false, "一", true},
 		"pushed out of the history":      {"done", []orcaEntry{tool, bot("做完了")}, 0, false, "做完了", true},
@@ -385,8 +388,9 @@ func TestCrossPlatformCoverageAnswerLoop(t *testing.T) {
 
 // A question that went out as a card is not announced a second time.
 func TestCrossPlatformCoverageAnswerLeavesTheQuestionToItsCard(t *testing.T) {
-	item := func(status string) string {
-		return fmt.Sprintf(`{"item":{"uid":"u7","number":7,"title":"选颜色","status":%q,"lastEventId":"e1"},"events":[]}`, status)
+	item := func(status string, updated ...int64) string {
+		at := append(updated, runnerNow().Add(time.Hour).UnixMilli())[0]
+		return fmt.Sprintf(`{"item":{"uid":"u7","number":7,"title":"选颜色","status":%q,"lastEventId":"e1","updatedAt":%d},"events":[]}`, status, at)
 	}
 	said := "已发起「[选颜色](item:7)」，请选择。"
 	for _, tc := range []struct {
@@ -396,6 +400,7 @@ func TestCrossPlatformCoverageAnswerLeavesTheQuestionToItsCard(t *testing.T) {
 	}{
 		{"only the question", said, []orcaStep{orcaOK("bot item show 7", item("needs_you"))}, nil},
 		{"and something else", "周报写好了。\n\n" + said, []orcaStep{orcaOK("bot item show 7", item("needs_you"))}, []string{"周报写好了。"}},
+		{"asked long ago", said, []orcaStep{orcaOK("bot item show 7", item("needs_you", 1))}, []string{"已发起「选颜色」，请选择。"}},
 		{"not waiting", said, []orcaStep{orcaOK("bot item show 7", item("in_progress"))}, []string{"已发起「选颜色」，请选择。"}},
 		{"unknown", said, []orcaStep{orcaFailure("bot item show 7", "runtime_error")}, []string{"已发起「选颜色」，请选择。"}},
 	} {

@@ -220,7 +220,9 @@ func (f *orcaForwarder) checkAsk(ctx context.Context, ask orcaAsk, wait time.Dur
 	if err != nil {
 		return orcaAskState{}, err
 	}
-	state.Text, state.Done = chat.answerTo(ask.Text, later, turn.Turn == "shared")
+	if state.Text, state.Done = chat.answerTo(ask.Text, later, turn.Turn == "shared"); !state.Done {
+		state.Step = chat.step()
+	}
 	return state, nil
 }
 
@@ -271,7 +273,8 @@ func (h orcaHistory) answerTo(text string, later int, shared bool) (answer strin
 		if end < 0 {
 			return orcaLastWords(turn), h.State != "working"
 		}
-		if answer = orcaLastWords(turn[:end]); answer != "" || !shared {
+		// A message that came in during the work leaves only a step before it.
+		if answer = orcaLastWords(turn[:end]); !shared || answer != "" && turn[end-1].Kind != "tool" {
 			return answer, true
 		}
 		at += end + 1
@@ -483,7 +486,7 @@ func (w *runnerWorker) forwardBotAnswers(ctx context.Context, f *orcaForwarder, 
 			}
 		}
 		if state.Done && state.Failure == nil && state.Text != "" {
-			state.Text = f.withoutAskedItems(ctx, state.Text)
+			state.Text = f.withoutAskedItems(ctx, state.Text, ask.SentMs)
 			state.Silent = state.Text == ""
 		}
 		if w.forwardBotAnswer(ctx, ask, state, loop) {
@@ -529,15 +532,15 @@ func (w *runnerWorker) forwardBotAnswer(ctx context.Context, ask orcaAsk, state 
 
 var orcaItemLink = regexp.MustCompile(`\[([^\]\n]*)\]\(item:(\d+)\)`)
 
-// withoutAskedItems leaves out the paragraphs that announce a question, because
-// the owner gets that question as a card. Links to other items keep their words:
+// withoutAskedItems leaves out the paragraphs that announce a question asked
+// since then, because the owner gets that question as a card. Links to other items keep their words:
 // only Orca can open them.
-func (f *orcaForwarder) withoutAskedItems(ctx context.Context, text string) string {
+func (f *orcaForwarder) withoutAskedItems(ctx context.Context, text string, sinceMs int64) string {
 	var kept []string
 	for _, part := range strings.Split(text, "\n\n") {
 		asked := slices.ContainsFunc(orcaItemLink.FindAllStringSubmatch(part, -1), func(link []string) bool {
 			item, _, ok := f.showBotItem(ctx, link[2])
-			if !ok {
+			if !ok || item.Updated < sinceMs {
 				return false
 			}
 			_, waits := buildNeedsYouNotifyRequest("", runnerOrcaBotInfo{}, item, runnerNow().UnixMilli())
