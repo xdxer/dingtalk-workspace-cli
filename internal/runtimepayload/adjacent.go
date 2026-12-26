@@ -17,7 +17,10 @@ import (
 	"github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/event/lock"
 )
 
-const ownershipName = ".dws-runtime-manifest.json"
+const (
+	ownershipName = ".dws-runtime-manifest.json"
+	stagePrefix   = ".dws-runtime-stage-"
+)
 
 // A pending record reserves the fixed library and configuration names. It is written
 // before the first rename, so another process can recover after interruption.
@@ -100,8 +103,18 @@ func MaterializeAdjacent(container []byte, root, targetOS, targetArch string) (s
 		}
 	}
 
+	// A command that ends while it stages leaves its directory behind. Staging
+	// happens under the lock, so any directory found here is abandoned.
+	if entries, err := os.ReadDir(root); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), stagePrefix) {
+				_ = os.RemoveAll(filepath.Join(root, entry.Name()))
+			}
+		}
+	}
+
 	// Only installation or repair stages and verifies a fresh embedded bundle.
-	stage, err := makeCacheTemporary(root, ".dws-runtime-stage-*")
+	stage, err := makeCacheTemporary(root, stagePrefix+"*")
 	if err != nil {
 		return fail()
 	}

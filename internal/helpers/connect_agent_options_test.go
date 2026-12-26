@@ -341,6 +341,7 @@ func TestQoderAgentMemoryPayloadIsPerConversation(t *testing.T) {
 // rely on: dry-run reports whether the channel CLI is installed, with the
 // install hint when missing.
 func TestRobotConnectDryRunShowsCliStatus(t *testing.T) {
+	withoutDesktopAgents(t)
 	t.Setenv("DWS_CONNECT_NO_INSTALL", "1")
 	stub := t.TempDir()
 	if err := writeExecStub(stub, "claude"); err != nil {

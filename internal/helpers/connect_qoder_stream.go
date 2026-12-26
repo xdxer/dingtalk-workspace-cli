@@ -50,6 +50,7 @@ type qoderStreamForwarder struct {
 	workDir            string
 	model              string
 	yolo               bool
+	auto               bool
 	sessions           *convSessions
 
 	mu sync.Mutex
@@ -65,6 +66,7 @@ func newQoderStreamForwarder(name, bin string, env []string, timeout time.Durati
 		workDir:            opts.WorkDir,
 		model:              opts.Model,
 		yolo:               opts.Yolo,
+		auto:               opts.Auto,
 		sessions:           sessions,
 	}
 }
@@ -109,6 +111,8 @@ func (f *qoderStreamForwarder) forwardWithAttachments(ctx context.Context, convI
 	}
 	if f.yolo {
 		args = append(args, "--permission-mode", "bypass_permissions", "--dangerously-skip-permissions")
+	} else if f.auto {
+		args = append(args, "--permission-mode", "auto")
 	} else {
 		args = append(args, "--system-prompt", "", "--setting-sources", "", "--tools", "")
 	}
@@ -390,6 +394,8 @@ func (f *qoderStreamForwarder) commandArgs() []string {
 	}
 	if f.yolo {
 		args = append(args, "--permission-mode", "bypass_permissions", "--dangerously-skip-permissions")
+	} else if f.auto {
+		args = append(args, "--permission-mode", "auto")
 	} else {
 		args = append(args,
 			"--system-prompt", "",

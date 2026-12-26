@@ -167,6 +167,8 @@ type orcaForwarder struct {
 	model              string
 	privateDiagnostics bool
 	sessions           *opencodeSessions // convID→orca session id; nil = stateless
+	ownerChats         *opencodeSessions // Bot→the chat for the owner's messages
+	ownerChatMu        sync.Mutex
 	launchMu           sync.Mutex
 }
 
@@ -457,12 +459,12 @@ func orcaPromptMatches(got, prompt string) bool {
 
 // Check cancellation at each submission boundary, including after a relaunch.
 // Only receipt recovery may proceed after cancellation of an admitted send.
-func (f *orcaForwarder) send(ctx context.Context, sessionID, text string) (requestID, orcaSessionID string, err error) {
+func (f *orcaForwarder) send(ctx context.Context, sessionID, text string, extra ...string) (requestID, orcaSessionID string, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", "", err
 	}
 	text = orcaSentPrompt(text)
-	args := []string{"agent", "send", "--id", orcaSessionAddressPrefix + sessionID, "--text", text}
+	args := append([]string{"agent", "send", "--id", orcaSessionAddressPrefix + sessionID, "--text", text}, extra...)
 	res := f.sendCall(ctx, args)
 	if !res.parsed && res.runErr != nil && isExecNotFound(res.runErr) {
 		return "", "", &orcaTurnError{Code: orcaCodeUnavailable, Detail: "找不到 Orca CLI"}
@@ -655,6 +657,7 @@ type orcaEntry struct {
 	Text      string `json:"text"`
 	Name      string `json:"name"`
 	Shortened bool   `json:"shortened"`
+	Pending   bool   `json:"pending"` // a dialog that nobody has answered
 }
 
 type orcaHistory struct {

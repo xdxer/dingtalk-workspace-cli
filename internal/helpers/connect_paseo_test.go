@@ -169,7 +169,7 @@ func (p *paseoFixture) count(op string) int {
 
 func TestCrossPlatformCoveragePaseoWiring(t *testing.T) {
 	p := fakePaseo(t)
-	if !slices.Contains(runnerSupportedChannels(), "paseo") || !slices.Contains(digitalEmployeeChannels(), "paseo") || !slices.Equal(runnerChannelCapabilities("paseo"), []string{"streaming", "cancel"}) {
+	if !slices.Contains(runnerSupportedChannels(), "paseo") || !slices.Contains(digitalEmployeeChannels(), "paseo") || !slices.Equal(runnerChannelCapabilities("paseo"), []string{"streaming", "cancel", "work"}) {
 		t.Fatal("missing channel or capabilities")
 	}
 	if buildConnectPlan("paseo", "", "")["method"] != "stream-bridge-paseo-cli" || connectAgentOptionsPayload("paseo", connectAgentOptions{Memory: true})["memory"] != "per-conversation-paseo-agent" {
