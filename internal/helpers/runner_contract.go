@@ -545,6 +545,7 @@ type runnerBinding struct {
 	Profile        string
 	Options        connectAgentOptions
 	Health         *connectHealth // set only for a background worker
+	Hello          string         // set until the computer has introduced itself
 }
 
 const runnerLegacyOrgError = "runner belongs to another organization"

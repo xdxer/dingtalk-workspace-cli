@@ -91,15 +91,18 @@ func (w *runnerWorker) setWork(taskID, state, step string) {
 }
 
 // workPayload is empty when there is nothing to tell.
-func (w *runnerWorker) workPayload() (payload string, sent []runnerWork) {
+func (w *runnerWorker) workPayload(hello string) (payload string, sent []runnerWork) {
 	w.work.mu.Lock()
 	defer w.work.mu.Unlock()
-	if len(w.work.list) == 0 {
+	if len(w.work.list) == 0 && hello == "" {
 		return "", nil
 	}
 	w.work.sentAt = runnerNow()
 	sent = append(sent, w.work.list...)
-	raw, _ := json.Marshal(map[string]any{"work": sent})
+	raw, _ := json.Marshal(struct {
+		Work  []runnerWork `json:"work,omitempty"`
+		Hello string       `json:"hello,omitempty"`
+	}{sent, hello})
 	return string(raw), sent
 }
 

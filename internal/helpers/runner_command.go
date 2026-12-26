@@ -694,8 +694,10 @@ func runRunnerConnect(cmd *cobra.Command, owner *runnerIdentity) (err error) {
 	if commandBoolFlag(cmd, daemonFlag) {
 		return startRunnerDaemon(cmd, binding)
 	}
+	binding.Hello = newRunnerHello()
 	if daemonWorker {
 		binding.Health = newRunnerDaemonHealth(binding)
+		binding.Hello = binding.Health.hello()
 		clearDaemonEnv(runnerDaemonKey(binding.BindingID))
 	}
 	connecting = true

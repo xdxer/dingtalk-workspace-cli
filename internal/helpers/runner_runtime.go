@@ -251,6 +251,7 @@ type runnerWorker struct {
 	botsMu                     sync.RWMutex
 	botsPayload                string
 	botsContentKey             string
+	botsReady                  bool
 	botsScanTrigger            chan struct{}
 	proactiveNotifyTrigger     chan struct{}
 	sem                        chan struct{}
@@ -499,6 +500,11 @@ func runRunnerWorker(parent context.Context, binding runnerBinding) error {
 	hbTicker := time.NewTicker(heartbeatEvery)
 	defer hbTicker.Stop()
 	w.hbTicker, w.hbEvery = hbTicker, heartbeatEvery
+	if w.hello() != "" {
+		if err := w.sendHeartbeat(ctx, maxConc, caps, ops); err != nil {
+			return err
+		}
+	}
 
 	if f, isOrca := w.fwd.(*orcaForwarder); isOrca && f.localRunner && orcaBotLocalEnabled() {
 		w.startOrcaBotsDiscoveryLoop(ctx, f)
@@ -732,6 +738,7 @@ func (w *runnerWorker) startOrcaBotsDiscoveryLoop(ctx context.Context, f *orcaFo
 			changed := contentKey != w.botsContentKey || w.botsPayload == ""
 			w.botsPayload = payload
 			w.botsContentKey = contentKey
+			w.botsReady = snap.Status == "ready"
 			w.botsMu.Unlock()
 			if changed {
 				select {
@@ -826,7 +833,8 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 		BotsJSON:       w.cachedBotsPayload(),
 	}
 	var told []runnerWork
-	hbReq.ExtJSON, told = w.workPayload()
+	hello := w.hello()
+	hbReq.ExtJSON, told = w.workPayload(hello)
 	resp, err := w.client.Heartbeat(ctx, hbReq)
 	if err != nil && hbReq.BotsJSON != "" && isRunnerBotsJSONUnsupportedErr(err) {
 		w.disableUnsupportedBots()
@@ -853,6 +861,9 @@ func (w *runnerWorker) sendHeartbeat(ctx context.Context, maxConc int, caps, ops
 	}
 	w.binding.Health.onConnected()
 	w.workSent(told)
+	if hello != "" {
+		w.helloSent()
+	}
 	w.setServerBotsEnabled(resp.OrcaBotsEnabled)
 	if proactiveEnabled, known := effectiveProactiveNotifyEnabled(resp.ProactiveNotifyEnabled, resp.ConfigJSON); known {
 		w.setServerProactiveNotifyEnabled(proactiveEnabled)

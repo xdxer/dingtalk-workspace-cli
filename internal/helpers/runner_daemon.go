@@ -168,6 +168,7 @@ func startRunnerDaemon(cmd *cobra.Command, binding runnerBinding) error {
 		return apperrors.NewInternal("resolve executable: " + err.Error())
 	}
 
+	leaveRunnerHello(dir)
 	args := runnerSuperviseArgs(os.Args[1:], binding)
 	settings := runnerDaemonEnv(key, binding)
 	env := os.Environ()

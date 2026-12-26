@@ -137,7 +137,7 @@ func TestCrossPlatformCoverageHeartbeatCarriesTheWork(t *testing.T) {
 	for i := range runnerWorkMax + 1 {
 		r.w.setWork(string(rune('a'+i)), runnerWorkRunning, "")
 	}
-	if _, sent := r.w.workPayload(); len(sent) != runnerWorkMax || slices.ContainsFunc(sent, func(i runnerWork) bool { return i.TaskID == "a" }) {
+	if _, sent := r.w.workPayload(""); len(sent) != runnerWorkMax || slices.ContainsFunc(sent, func(i runnerWork) bool { return i.TaskID == "a" }) {
 		t.Fatalf("work = %+v", sent)
 	}
 }

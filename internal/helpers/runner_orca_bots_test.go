@@ -223,6 +223,7 @@ type stubRunnerBridgeClient struct {
 	proactiveNotifyOmit    bool
 	registerReqs           []runnerRegisterRequest
 	hbReqs                 []runnerHeartbeatRequest
+	hbErr                  error
 	claimReqs              []runnerClaimRequest
 	startReqs              []runnerStartRequest
 	events                 []runnerEventRequest
@@ -259,6 +260,9 @@ func (c *stubRunnerBridgeClient) Heartbeat(_ context.Context, req runnerHeartbea
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.hbReqs = append(c.hbReqs, req)
+	if c.hbErr != nil {
+		return runnerHeartbeatData{}, c.hbErr
+	}
 	if c.rejectBots && req.BotsJSON != "" {
 		return runnerHeartbeatData{}, &runnerRPCError{Tool: runnerToolHeartbeat, Code: runnerErrInvalidArgument, Message: "unknown field botsJson"}
 	}
