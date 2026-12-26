@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -170,6 +171,7 @@ type orcaAskState struct {
 	Queued    bool
 	Step      string // what the Bot said before its latest action
 	Text      string
+	Silent    bool // the owner has a card for all that the Bot said
 	Failure   *orcaTurnError
 }
 
@@ -479,6 +481,10 @@ func (w *runnerWorker) forwardBotAnswers(ctx context.Context, f *orcaForwarder, 
 				continue // the history can lag behind the turn
 			}
 		}
+		if state.Done && state.Failure == nil && state.Text != "" {
+			state.Text = f.withoutAskedItems(ctx, state.Text)
+			state.Silent = state.Text == ""
+		}
 		if w.forwardBotAnswer(ctx, ask, state, loop) {
 			delete(loop.next, ask.RequestID)
 			delete(loop.empty, ask.RequestID)
@@ -506,7 +512,7 @@ func (w *runnerWorker) forwardBotAnswer(ctx context.Context, ask orcaAsk, state 
 	nowMs := runnerNow().UnixMilli()
 	// Messages that joined one turn have one answer.
 	repeated := state.Done && loop.said[ask.Chat].text == text && ask.SentMs < loop.said[ask.Chat].atMs
-	if !repeated && !w.tellOwner(ctx, ask, eventID, text, nowMs) {
+	if !repeated && !state.Silent && !w.tellOwner(ctx, ask, eventID, text, nowMs) {
 		return false
 	}
 	if state.Done {
@@ -518,6 +524,29 @@ func (w *runnerWorker) forwardBotAnswer(ctx context.Context, ask orcaAsk, state 
 		}
 	})
 	return state.Done
+}
+
+var orcaItemLink = regexp.MustCompile(`\[([^\]\n]*)\]\(item:(\d+)\)`)
+
+// withoutAskedItems leaves out the paragraphs that announce a question, because
+// the owner gets that question as a card. Links to other items keep their words:
+// only Orca can open them.
+func (f *orcaForwarder) withoutAskedItems(ctx context.Context, text string) string {
+	var kept []string
+	for _, part := range strings.Split(text, "\n\n") {
+		asked := slices.ContainsFunc(orcaItemLink.FindAllStringSubmatch(part, -1), func(link []string) bool {
+			item, _, ok := f.showBotItem(ctx, link[2])
+			if !ok {
+				return false
+			}
+			_, waits := buildNeedsYouNotifyRequest("", runnerOrcaBotInfo{}, item, runnerNow().UnixMilli())
+			return waits
+		})
+		if !asked {
+			kept = append(kept, orcaItemLink.ReplaceAllString(part, "$1"))
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n\n"))
 }
 
 func (w *runnerWorker) tellOwner(ctx context.Context, ask orcaAsk, eventID, text string, nowMs int64) bool {

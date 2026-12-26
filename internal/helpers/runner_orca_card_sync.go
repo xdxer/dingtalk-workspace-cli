@@ -16,6 +16,7 @@ package helpers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -35,16 +36,16 @@ func sentAsChoiceCard(req runnerNotifyRequest) bool {
 	return req.Kind == runnerNotifyKindNeedsYou && req.ChatID != "" && strings.Contains(req.MetaJSON, `"choice":{`)
 }
 
-// showBotItem reads one item with its event log.
-func (f *orcaForwarder) showBotItem(ctx context.Context, uid string) (item orcaBotItemRecord, events []orcaBotItemEventRecord, ok bool) {
+// showBotItem reads one item, by its uid or number, with its event log.
+func (f *orcaForwarder) showBotItem(ctx context.Context, id string) (item orcaBotItemRecord, events []orcaBotItemEventRecord, ok bool) {
 	ctx, cancel := context.WithTimeout(ctx, orcaNotifyCallTimeout)
 	defer cancel()
-	res := f.call(ctx, []string{"bot", "item", "show", uid})
+	res := f.call(ctx, []string{"bot", "item", "show", id})
 	var out struct {
 		Item   orcaBotItemRecord        `json:"item"`
 		Events []orcaBotItemEventRecord `json:"events"`
 	}
-	if !res.parsed || !res.env.OK || json.Unmarshal(res.env.Result, &out) != nil || out.Item.UID != uid {
+	if !res.parsed || !res.env.OK || json.Unmarshal(res.env.Result, &out) != nil || (out.Item.UID != id && fmt.Sprint(out.Item.Number) != id) {
 		return orcaBotItemRecord{}, nil, false
 	}
 	return out.Item, out.Events, true

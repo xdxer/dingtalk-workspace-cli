@@ -382,3 +382,34 @@ func TestCrossPlatformCoverageAnswerLoop(t *testing.T) {
 		t.Fatalf("notices = %+v", r.client.notifies)
 	}
 }
+
+// A question that went out as a card is not announced a second time.
+func TestCrossPlatformCoverageAnswerLeavesTheQuestionToItsCard(t *testing.T) {
+	item := func(status string) string {
+		return fmt.Sprintf(`{"item":{"uid":"u7","number":7,"title":"选颜色","status":%q,"lastEventId":"e1"},"events":[]}`, status)
+	}
+	said := "已发起「[选颜色](item:7)」，请选择。"
+	for _, tc := range []struct {
+		name, text string
+		steps      []orcaStep
+		want       []string
+	}{
+		{"only the question", said, []orcaStep{orcaOK("bot item show 7", item("needs_you"))}, nil},
+		{"and something else", "周报写好了。\n\n" + said, []orcaStep{orcaOK("bot item show 7", item("needs_you"))}, []string{"周报写好了。"}},
+		{"not waiting", said, []orcaStep{orcaOK("bot item show 7", item("in_progress"))}, []string{"已发起「选颜色」，请选择。"}},
+		{"unknown", said, []orcaStep{orcaFailure("bot item show 7", "runtime_error")}, []string{"已发起「选颜色」，请选择。"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newOrcaNotifyRig(t)
+			r.ask("问我", "r1")
+			steps := append([]orcaStep{orcaWaitStep("r1", orcaTurnDone), orcaReadStep("c1", "done", orcaSaidUser(r.w.recentAsks()[0].Text), orcaSaidBot(tc.text))}, tc.steps...)
+			var got []string
+			for _, n := range r.look(newOrcaAnswerLoop(), steps...) {
+				got = append(got, n.Summary)
+			}
+			if !slices.Equal(got, tc.want) || r.w.recentAsks()[0].DoneMs == 0 {
+				t.Fatalf("told %q, asks %+v", got, r.w.recentAsks())
+			}
+		})
+	}
+}
