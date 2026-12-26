@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -432,7 +433,7 @@ func (w *runnerWorker) startOrcaAnswerLoop(ctx context.Context, f *orcaForwarder
 		defer w.wg.Done()
 		ticker := time.NewTicker(orcaAskTick)
 		defer ticker.Stop()
-		loop := orcaAnswerLoop{next: map[string]time.Time{}, empty: map[string]int{}, said: map[string]orcaSaid{}}
+		loop := orcaAnswerLoop{next: map[string]time.Time{}, empty: map[string]int{}, said: map[string]int64{}}
 		for {
 			select {
 			case <-ctx.Done():
@@ -447,12 +448,7 @@ func (w *runnerWorker) startOrcaAnswerLoop(ctx context.Context, f *orcaForwarder
 type orcaAnswerLoop struct {
 	next  map[string]time.Time // by request, when to look again
 	empty map[string]int       // by request, how often its turn was over without words
-	said  map[string]orcaSaid  // by chat, the last words that went to the owner
-}
-
-type orcaSaid struct {
-	text string
-	atMs int64
+	said  map[string]int64     // by chat and answer, when the owner got it
 }
 
 func (w *runnerWorker) forwardBotAnswers(ctx context.Context, f *orcaForwarder, loop *orcaAnswerLoop) {
@@ -515,12 +511,14 @@ func (w *runnerWorker) forwardBotAnswer(ctx context.Context, ask orcaAsk, state 
 	text = sanitizeOrcaNotifyMultiline(text, orcaNotifySummaryMaxRunes)
 	nowMs := runnerNow().UnixMilli()
 	// Messages that joined one turn have one answer.
-	repeated := state.Done && loop.said[ask.Chat].text == text && ask.SentMs < loop.said[ask.Chat].atMs
+	said := ask.Chat + "\n" + text
+	repeated := state.Done && ask.SentMs < loop.said[said]
 	if !repeated && !state.Silent && !w.tellOwner(ctx, ask, eventID, text, nowMs) {
 		return false
 	}
 	if state.Done {
-		loop.said[ask.Chat] = orcaSaid{text: text, atMs: nowMs}
+		maps.DeleteFunc(loop.said, func(_ string, atMs int64) bool { return atMs < nowMs-orcaAskMaxAge.Milliseconds() })
+		loop.said[said] = nowMs
 	}
 	w.updateAsk(ask.RequestID, func(a *orcaAsk) {
 		if a.Waiting = true; state.Done {

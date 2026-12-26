@@ -168,7 +168,7 @@ func (r *orcaNotifyRig) look(loop *orcaAnswerLoop, steps ...orcaStep) []runnerNo
 }
 
 func newOrcaAnswerLoop() *orcaAnswerLoop {
-	return &orcaAnswerLoop{next: map[string]time.Time{}, empty: map[string]int{}, said: map[string]orcaSaid{}}
+	return &orcaAnswerLoop{next: map[string]time.Time{}, empty: map[string]int{}, said: map[string]int64{}}
 }
 
 func TestCrossPlatformCoverageAnswerReachesTheOwnerOnce(t *testing.T) {
@@ -221,6 +221,20 @@ func TestCrossPlatformCoverageAnswersOfABusyBot(t *testing.T) {
 	n := r.look(loop, orcaWaitStep("r1", orcaTurnShared), chat, orcaWaitStep("r2", orcaTurnDone), chat)
 	if len(n) != 1 || n[0].Summary != "一起答" || slices.ContainsFunc(r.w.recentAsks(), func(a orcaAsk) bool { return a.DoneMs == 0 }) {
 		t.Fatalf("answers = %+v, asks = %+v", n, r.w.recentAsks())
+	}
+
+	// Orca can answer some of them in one turn and the rest in another, in any order.
+	loop = newOrcaAnswerLoop()
+	r.now = r.now.Add(time.Minute)
+	var steps []orcaStep
+	for i, answer := range []string{"第一批", "第二批", "第一批"} {
+		text := fmt.Sprintf("连发%d", i)
+		r.ask(text, "b"+text)
+		steps = append(steps, orcaWaitStep("b"+text, orcaTurnShared), orcaReadStep("c1", "done", orcaSaidUser(askMatchText(text+"\n\n"+orcaAskNote)), orcaSaidBot(answer)))
+	}
+	r.now = r.now.Add(time.Second)
+	if n := r.look(loop, steps...); len(n) != 2 || n[0].Summary != "第一批" || n[1].Summary != "第二批" {
+		t.Fatalf("answers = %+v", n)
 	}
 
 	// The history can lag behind the turn; a Bot can also stay silent.
