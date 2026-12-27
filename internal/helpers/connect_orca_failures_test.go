@@ -404,3 +404,24 @@ func TestCrossPlatformCoverageOrcaInterruptedReads(t *testing.T) {
 	_, err = f.read(t.Context(), "s", "q", nil)
 	requireOrcaError(t, err, orcaCodeReplyUnreadable, true)
 }
+
+func TestOrcaCLIIsFoundInsideTheApp(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	want := filepath.Join(home, "Applications/Orca.app/Contents/Resources/bin/orca")
+	if err := os.MkdirAll(filepath.Dir(want), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(want, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spec := agentSpecs["orca"]
+	if len(spec.globs) != 2 || spec.globs[0] != "/Applications/Orca.app/Contents/Resources/bin/orca" {
+		t.Fatalf("globs = %v", spec.globs)
+	}
+	// The first place depends on this machine, so only the owner's own is tried.
+	if got, ok := locateBinary(spec.bins, spec.globs[1:]); !ok || got != want {
+		t.Fatalf("locateBinary = %q, %v, want %q", got, ok, want)
+	}
+}

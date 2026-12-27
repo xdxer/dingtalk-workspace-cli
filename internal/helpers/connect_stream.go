@@ -867,8 +867,10 @@ var agentSpecs = map[string]agentSpec{
 		hint:  "安装并启动 Paseo，确保 paseo 在 PATH 中并配置可用的 provider"},
 	// orca drives a chat agent inside the local Orca ADE through the Orca CLI
 	// (agent launch / send / wait / read, see connect_orca.go). The CLI ships
-	// with the desktop app (Linux: orca-ide), so it is hint-only.
+	// with the desktop app (Linux: orca-ide), so it works before Orca has put it
+	// on PATH.
 	"orca": {app: "Orca（本地 ADE）", bins: orcaCLINames(runtime.GOOS),
+		globs:     orcaCLIGlobs,
 		hint:      "安装并启动 Orca 桌面端（https://onorca.dev），在 Settings → General → Orca CLI 注册命令行（Linux 为 orca-ide）",
 		modelFlag: "--model"},
 	// t3code drives threads inside the local T3 Code server through the `t3` CLI

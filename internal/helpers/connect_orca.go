@@ -92,6 +92,12 @@ func orcaCLINames(goos string) []string {
 	return []string{"orca"}
 }
 
+// orcaCLIGlobs is where the macOS app keeps its CLI, for all users or for one.
+var orcaCLIGlobs = []string{
+	"/Applications/Orca.app/Contents/Resources/bin/orca",
+	"~/Applications/Orca.app/Contents/Resources/bin/orca",
+}
+
 // orcaTurnError classifies an Orca failure. Submitted reports whether the
 // message may already be inside Orca; such turns must never be resent.
 type orcaTurnError struct {
