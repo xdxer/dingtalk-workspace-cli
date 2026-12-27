@@ -122,7 +122,7 @@ func TestDevSchemaAllDumpToolsParseable(t *testing.T) {
 	if canonicals["dev.reset_dev_app_credentials"] {
 		t.Error("dev schema --all dump includes credential reset, which is excluded from the public migration")
 	}
-	for _, want := range []string{"dev.runner_connect", "dev.runner_detect", "dev.runner_list", "dev.runner_unbind"} {
+	for _, want := range []string{"dev.runner_connect", "dev.runner_detect", "dev.runner_list", "dev.runner_setup", "dev.runner_status", "dev.runner_stop", "dev.runner_unbind"} {
 		if !canonicals[want] {
 			t.Errorf("dev schema --all dump missing canonical tool %q", want)
 		}
@@ -130,14 +130,14 @@ func TestDevSchemaAllDumpToolsParseable(t *testing.T) {
 }
 
 // TestDevSchemaAllDumpCountStable 是队列 B192 的补充观察断言：dev 子树装配 dump
-// 的 tool 数量稳定（当前 89，含 4 条 dev runner 命令；包含最新 main 的 dev 工具、显式 hybrid
+// 的 tool 数量稳定（当前 92，含 7 条 dev runner 命令；包含最新 main 的 dev 工具、显式 hybrid
 // dev connect、应用可见范围、权限数据范围查询、liteapp 和 9 条 dev event 应用事件定义配置命令，
 // 不包含凭证重置），作为回归基线快照。数量变化提示 dev 命令表面变更，需复核装配。
 func TestDevSchemaAllDumpCountStable(t *testing.T) {
 	dump := assembleDevSchemaAllDump(t)
 	for _, p := range dump.Products {
 		if p.ID == "dev" {
-			const wantTools = 89
+			const wantTools = 92
 			if len(p.Tools) != wantTools {
 				t.Fatalf("dev schema --all tool count = %d, want %d", len(p.Tools), wantTools)
 			}

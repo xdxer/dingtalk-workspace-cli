@@ -378,3 +378,25 @@ func TestCrossPlatformCoverageRunnerPersonalStreamSourceID(t *testing.T) {
 		t.Fatalf("hash suffix changed across editions: %q vs %q", gotCustom, gotA)
 	}
 }
+
+func TestRunnersOnOneComputerReportTheSameHostTag(t *testing.T) {
+	codex := runnerBinding{BindingID: "lr-1", DeviceID: "dev-a", Tags: []string{"macos"}}
+	orca := runnerBinding{BindingID: "lr-2", DeviceID: "dev-a"}
+	other := runnerBinding{BindingID: "lr-3", DeviceID: "dev-b"}
+	tags := codex.reportedTags()
+	if len(tags) != 2 || tags[0] != "macos" || !strings.HasPrefix(tags[1], "host:") || strings.Contains(tags[1], "dev-a") {
+		t.Fatalf("tags = %v", tags)
+	}
+	if got := orca.reportedTags(); len(got) != 1 || got[0] != tags[1] {
+		t.Fatalf("same computer: %v, %v", got, tags)
+	}
+	if got := other.reportedTags(); got[0] == tags[1] {
+		t.Fatalf("another computer has the same tag: %v", got)
+	}
+	if len(codex.Tags) != 1 {
+		t.Fatalf("the binding's own tags changed: %v", codex.Tags)
+	}
+	if got := (runnerBinding{Tags: []string{"x"}}).reportedTags(); len(got) != 1 {
+		t.Fatalf("without a device ID: %v", got)
+	}
+}

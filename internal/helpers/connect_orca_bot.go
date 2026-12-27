@@ -114,7 +114,7 @@ func (f *orcaForwarder) botMailbox(ctx context.Context) (string, error) {
 	if f.workDir != "" {
 		triedPreferred = "path:" + f.workDir
 		var retryable bool
-		handle, retryable = f.createBotMailboxOnWorktree(ctx, triedPreferred)
+		handle, retryable = f.createShellOnWorktree(ctx, triedPreferred, f.mailboxTitle)
 		if handle == "" && !retryable {
 			return "", unavailable
 		}
@@ -129,7 +129,7 @@ func (f *orcaForwarder) botMailbox(ctx context.Context) (string, error) {
 		}
 		for _, worktree := range candidates {
 			var retryable bool
-			handle, retryable = f.createBotMailboxOnWorktree(ctx, worktree)
+			handle, retryable = f.createShellOnWorktree(ctx, worktree, f.mailboxTitle)
 			if handle != "" || !retryable {
 				break
 			}
@@ -147,9 +147,9 @@ func (f *orcaForwarder) botMailbox(ctx context.Context) (string, error) {
 	return handle, nil
 }
 
-func (f *orcaForwarder) createBotMailboxOnWorktree(ctx context.Context, worktree string) (string, bool) {
+func (f *orcaForwarder) createShellOnWorktree(ctx context.Context, worktree, title string) (string, bool) {
 	// Omitting --command starts Orca's default shell without an agent.
-	created := f.botTerminalCall(ctx, "terminal", "create", "--worktree", worktree, "--title", f.mailboxTitle)
+	created := f.botTerminalCall(ctx, "terminal", "create", "--worktree", worktree, "--title", title)
 	var out struct {
 		Terminal orcaBotTerminal `json:"terminal"`
 	}
@@ -290,13 +290,17 @@ func (f *orcaForwarder) rememberBotChat(key, chat string) {
 }
 
 func (f *orcaForwarder) sendBot(ctx context.Context, terminal, chat, text string) (string, string, error) {
+	return f.sendBotAs(ctx, f.bot, terminal, chat, "question", "DingTalk", text)
+}
+
+func (f *orcaForwarder) sendBotAs(ctx context.Context, bot, terminal, chat, kind, subject, text string) (string, string, error) {
 	if ctx.Err() != nil {
 		return "", "", &orcaTurnError{Code: orcaCodeBotRefused, Detail: "Orca Bot 发送前等待超时"}
 	}
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orcaShortCallTimeout)
 	defer cancel()
-	args := []string{"orchestration", "send", "--to", "bot:" + f.bot, "--from", terminal,
-		"--chat", chat, "--type", "question", "--subject", "DingTalk", "--body-file", "-", "--full", "--environment", "local"}
+	args := []string{"orchestration", "send", "--to", "bot:" + bot, "--from", terminal,
+		"--chat", chat, "--type", kind, "--subject", subject, "--body-file", "-", "--full", "--environment", "local"}
 	res := f.callWithInput(callCtx, args, strings.NewReader(text))
 	if res.exitCode > 0 && res.parsed && !res.env.OK {
 		code := res.errorCode()

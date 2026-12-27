@@ -266,8 +266,8 @@ func TestCrossPlatformCoverageT3CodeRegistrationAndThreeEntries(t *testing.T) {
 	if !slices.Contains(digitalEmployeeChannels(), "t3code") || !slices.Contains(runnerSupportedChannels(), "t3code") {
 		t.Fatal("t3code missing from digital employee or runner channel lists")
 	}
-	if caps := runnerChannelCapabilities("t3code"); !slices.Equal(caps, []string{runnerCapCancel}) {
-		t.Fatalf("runnerChannelCapabilities(t3code) = %v, want [cancel]", caps)
+	if caps := runnerChannelCapabilities("t3code"); !slices.Equal(caps, []string{runnerCapCancel, runnerCapWork}) {
+		t.Fatalf("runnerChannelCapabilities(t3code) = %v, want [cancel work]", caps)
 	}
 	// Never implicitly selected by auto-detection.
 	t.Setenv("PATH", ft.dir)

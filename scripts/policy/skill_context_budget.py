@@ -16,6 +16,7 @@ ROOT_MAX_BYTES = {
     "mail": 9480,
     "minutes": 18302,
     "misc": 26534,
+    "runner": 5200,
     "shared": 7035,
     "tag": 8033,
     "todo": 12201,

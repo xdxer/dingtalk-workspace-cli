@@ -538,7 +538,7 @@ func TestCrossPlatformCoverageAgyWiringAndPreviews(t *testing.T) {
 	if !slices.Contains(runnerSupportedChannels(), "agy") {
 		t.Fatal("runnerSupportedChannels missing agy")
 	}
-	if !slices.Equal(runnerChannelCapabilities("agy"), []string{runnerCapStreaming, runnerCapCancel}) {
+	if !slices.Equal(runnerChannelCapabilities("agy"), []string{runnerCapStreaming, runnerCapCancel, runnerCapWork}) {
 		t.Fatalf("runnerChannelCapabilities(agy) = %v", runnerChannelCapabilities("agy"))
 	}
 
